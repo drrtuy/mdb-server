@@ -24,4 +24,14 @@ dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
                            bool deleted, const char *rel_path,
                            uint64_t lsn) noexcept;
 
+dberr_t ps_put_frm(const char *rel_path, bool deleted, const void *frm_buf,
+                   size_t frm_len, uint64_t lsn) noexcept;
+
+dberr_t ps_sync_table_frm(const char *table_path, bool deleted,
+                          const void *frm_buf, size_t frm_len,
+                          uint64_t lsn,
+                          const char *fallback_src_table_path = nullptr) noexcept;
+
+uint64_t ps_get_timeline_lsn() noexcept;
+
 #endif /* ps0client_h */

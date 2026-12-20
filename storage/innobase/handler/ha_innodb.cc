@@ -151,6 +151,7 @@ MDL_ticket *get_mdl_ticket(TABLE *table) noexcept;
 #include <mysql/service_wsrep.h>
 
 #include "ha_innodb.h"
+#include "ps0client.h"
 #include "i_s.h"
 
 #include <string>
@@ -1691,13 +1692,26 @@ inline void ha_innobase::reload_statistics()
 
 /** After ALTER TABLE, recompute statistics. */
 static int innodb_notify_tabledef_changed(handlerton *,
-                                          LEX_CSTRING *, LEX_CSTRING *,
-                                          LEX_CUSTRING *, LEX_CUSTRING *,
+                                          LEX_CSTRING *db,
+                                          LEX_CSTRING *table_name,
+                                          LEX_CUSTRING *frm_image,
+                                          LEX_CUSTRING *,
                                           handler *handler)
 {
   DBUG_ENTER("innodb_notify_tabledef_changed");
   if (handler)
     static_cast<ha_innobase*>(handler)->reload_statistics();
+  if (ps_is_enabled() && db && table_name && db->str && table_name->str)
+  {
+    char tbl_path[FN_REFLEN];
+    snprintf(tbl_path, sizeof(tbl_path), "./%.*s/%.*s",
+             static_cast<int>(db->length), db->str,
+             static_cast<int>(table_name->length), table_name->str);
+    (void)ps_sync_table_frm(tbl_path, false,
+                            frm_image ? frm_image->str : nullptr,
+                            frm_image ? frm_image->length : 0,
+                            log_sys.get_lsn());
+  }
   DBUG_RETURN(0);
 }
 
@@ -13957,7 +13971,16 @@ ha_innobase::create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
 int ha_innobase::create(const char *name, TABLE *form,
                         HA_CREATE_INFO *create_info)
 {
-  return create(name, form, create_info, srv_file_per_table);
+  int err= create(name, form, create_info, srv_file_per_table);
+  if (!err && ps_is_enabled() && (!create_info || !create_info->tmp_table()))
+  {
+    const void *frm_ptr= (form && form->s && form->s->frm_image)
+      ? form->s->frm_image->str : nullptr;
+    const size_t frm_len= (form && form->s && form->s->frm_image)
+      ? form->s->frm_image->length : 0;
+    (void)ps_sync_table_frm(name, false, frm_ptr, frm_len, log_sys.get_lsn());
+  }
+  return err;
 }
 
 /*****************************************************************//**
@@ -14383,6 +14406,9 @@ err_exit:
   for (pfs_os_file_t d : deleted)
     os_file_close(d);
   log_write_up_to(trx->commit_lsn, true);
+  if (ps_is_enabled())
+    (void)ps_sync_table_frm(name, true, nullptr, 0,
+                            trx->commit_lsn ? trx->commit_lsn : log_sys.get_lsn());
   trx->commit_lsn= 0;
   if (trx != parent_trx)
     trx->free();
@@ -14911,6 +14937,16 @@ ha_innobase::rename_table(
 
 	if (error == DB_SUCCESS) {
 		log_write_up_to(trx->commit_lsn, true);
+		if (ps_is_enabled()) {
+			const lsn_t rlsn = trx->commit_lsn
+				? trx->commit_lsn : log_sys.get_lsn();
+			if (!from_temp) {
+				(void)ps_sync_table_frm(from, true, nullptr, 0, rlsn);
+			}
+			if (!dict_table_t::is_temporary_name(norm_to)) {
+				(void)ps_sync_table_frm(to, false, nullptr, 0, rlsn, from);
+			}
+		}
 	}
 	trx->flush_log_later = false;
 	trx->clear_and_free();
