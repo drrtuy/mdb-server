@@ -377,6 +377,7 @@ SET(INNOBASE_SOURCES
 	mem/mem0mem.cc
 	mtr/mtr0mtr.cc
 	os/os0file.cc
+	os/ps0client.cc
 	page/page0cur.cc
 	page/page0page.cc
 	page/page0zip.cc

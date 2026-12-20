@@ -20918,6 +20918,25 @@ static MYSQL_SYSVAR_ULONGLONG(binlog_state_interval,
   NULL, NULL, 2*1024*1024,
   32768, ULONGLONG_MAX, 0);
 
+extern char *srv_pageserver_socket;
+extern ulonglong srv_timeline_id;
+extern ulonglong srv_read_lsn;
+
+static MYSQL_SYSVAR_STR(pageserver_socket, srv_pageserver_socket,
+  PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+  "Unix domain socket path for InnoDB Pageserver",
+  NULL, NULL, NULL);
+
+static MYSQL_SYSVAR_ULONGLONG(timeline_id, srv_timeline_id,
+  PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+  "Timeline ID for InnoDB Pageserver",
+  NULL, NULL, 1, 1, ~0ULL, 0);
+
+static MYSQL_SYSVAR_ULONGLONG(read_lsn, srv_read_lsn,
+  PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+  "Upper bound LSN for InnoDB Pageserver page reads",
+  NULL, NULL, ~0ULL, 1, ~0ULL, 0);
+
 static struct st_mysql_sys_var* innobase_system_variables[]= {
   MYSQL_SYSVAR(autoextend_increment),
   MYSQL_SYSVAR(buffer_pool_size),
@@ -21106,6 +21125,9 @@ static struct st_mysql_sys_var* innobase_system_variables[]= {
   MYSQL_SYSVAR(encrypt_temporary_tables),
   MYSQL_SYSVAR(truncate_temporary_tablespace_now),
   MYSQL_SYSVAR(binlog_state_interval),
+  MYSQL_SYSVAR(pageserver_socket),
+  MYSQL_SYSVAR(timeline_id),
+  MYSQL_SYSVAR(read_lsn),
 
   NULL
 };
