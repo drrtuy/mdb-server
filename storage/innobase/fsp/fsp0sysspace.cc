@@ -33,6 +33,7 @@ Refactored 2013-7-26 by Kevin Lewis
 #include "os0file.h"
 #include "row0mysql.h"
 #include "buf0dblwr.h"
+#include "ps0client.h"
 #include "log.h"
 
 /** The server header file is included to access opt_initialize global variable.
@@ -591,7 +592,7 @@ inline dberr_t SysTablespace::read_lsn_and_check_flags()
 
 	ut_a(it->order() == 0);
 
-	if (srv_operation  <= SRV_OPERATION_EXPORT_RESTORED) {
+	if (!ps_is_enabled() && srv_operation <= SRV_OPERATION_EXPORT_RESTORED) {
 		buf_dblwr.init_or_load_pages(it->handle(), it->filepath());
 	}
 

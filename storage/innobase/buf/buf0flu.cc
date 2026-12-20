@@ -42,6 +42,7 @@ Created 11/11/1995 Heikki Tuuri
 #include "srv0mon.h"
 #include "fil0pagecompress.h"
 #include "fsp_binlog.h"
+#include "ps0client.h"
 #include "lzo/lzo1x.h"
 #include "snappy-c.h"
 
@@ -898,7 +899,7 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
     write_frame= page;
   }
 
-  if ((s & LRU_MASK) == REINIT || !space->use_doublewrite())
+  if ((s & LRU_MASK) == REINIT || !space->use_doublewrite() || ps_is_enabled())
   {
     if (!space->is_temporary() && !space->is_being_imported() &&
         lsn > log_sys.get_flushed_lsn())

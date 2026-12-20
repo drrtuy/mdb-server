@@ -28,6 +28,7 @@ Created 2013-7-26 by Kevin Lewis
 #include "fsp0types.h"
 #include "os0file.h"
 #include "page0page.h"
+#include "ps0client.h"
 #include "srv0start.h"
 #include "log.h"
 
@@ -298,6 +299,17 @@ Datafile::read_first_page(bool read_only_mode)
 	dberr_t		err = DB_ERROR;
 	size_t		page_size = UNIV_PAGE_SIZE_MAX;
 
+	if (ps_is_enabled() && m_space_id != UINT32_MAX) {
+		bool found = false;
+		if (ps_get_page(m_space_id, 0, srv_read_lsn, m_first_page,
+				srv_page_size, &found) == DB_SUCCESS && found) {
+			err = (m_order == 0)
+				? read_first_page_flags(m_first_page)
+				: DB_SUCCESS;
+			return err;
+		}
+	}
+
 	/* Don't want unnecessary complaints about partial reads. */
 
 	while (page_size >= UNIV_PAGE_SIZE_MIN) {
@@ -361,6 +373,10 @@ dberr_t Datafile::validate_to_dd(uint32_t space_id, uint32_t flags)
 
 	if (!is_open()) {
 		return DB_ERROR;
+	}
+
+	if (m_space_id == UINT32_MAX) {
+		m_space_id = space_id;
 	}
 
 	/* Validate this single-table-tablespace with the data dictionary,

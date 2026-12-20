@@ -49,6 +49,8 @@ Created 10/21/1995 Heikki Tuuri
 #include "fil0fil.h"
 #include "fsp0fsp.h"
 #include "buf0dblwr.h"
+#include "log0log.h"
+#include "ps0client.h"
 
 #include <tpool_structs.h>
 
@@ -1545,6 +1547,10 @@ bool os_file_set_size(const char *name, os_file_t file, os_offset_t size,
                       bool is_sparse) noexcept
 {
 	ut_ad(!(size & 4095));
+
+	if (ps_is_enabled() && (!name || !strstr(name, "ib_logfile"))) {
+		is_sparse = true;
+	}
 
 	if (is_sparse) {
 		bool success = !ftruncate(file, size);
@@ -3635,13 +3641,32 @@ bool fil_node_t::read_page0(const byte *dpage, bool no_lsn) noexcept
   if (!deferred)
   {
     page_t *apage= static_cast<byte*>(aligned_malloc(psize, psize));
-    if (os_file_read(IORequestRead, handle, apage, 0, psize, nullptr) !=
+    bool ps_found= false;
+    if (ps_is_enabled() && !space->is_temporary())
+    {
+      if (ps_get_page(space->id, 0, srv_read_lsn, apage, psize, &ps_found) ==
+          DB_SUCCESS && ps_found)
+      {
+        (void)os_file_write_func(IORequestWrite, name, handle, apage, 0, psize);
+      }
+    }
+    if (!ps_found &&
+        os_file_read(IORequestRead, handle, apage, 0, psize, nullptr) !=
         DB_SUCCESS)
     {
       sql_print_error("InnoDB: Unable to read first page of file %s", name);
    err_exit:
       aligned_free(apage);
       return false;
+    }
+    if (ps_is_enabled() && !space->is_temporary() && !ps_found)
+    {
+      uint64_t p0_lsn= mach_read_from_8(apage + FIL_PAGE_LSN);
+      if (!p0_lsn) p0_lsn= log_sys.get_lsn();
+      (void)ps_put_page(space->id, 0, p0_lsn, apage, psize);
+      (void)ps_send_space_meta(space->id,
+                               static_cast<uint32_t>(size_bytes / psize),
+                               false, name, p0_lsn);
     }
 
     const page_t *page= apage;

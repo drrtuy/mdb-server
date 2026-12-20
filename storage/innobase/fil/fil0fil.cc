@@ -46,6 +46,7 @@ Created 10/25/1995 Heikki Tuuri
 #include "trx0purge.h"
 #include "buf0lru.h"
 #include "buf0flu.h"
+#include "ps0client.h"
 #include "log.h"
 #ifdef __linux__
 # include <sys/types.h>
@@ -521,7 +522,7 @@ void fil_space_t::flush_low() noexcept
       break;
   }
 
-  if (fil_system.is_write_through())
+  if (fil_system.is_write_through() || (ps_is_enabled() && !is_temporary()))
     goto skip_flush;
 
   fil_n_pending_tablespace_flushes++;
@@ -641,6 +642,10 @@ fil_space_extend_must_retry(
 	uint32_t file_size = last_page_no - file_start_page_no;
 	space->size += file_size - node->size;
 	node->size = file_size;
+	if (ps_is_enabled() && !space->is_temporary()) {
+		(void)ps_send_space_meta(space->id, space->size, false,
+					 node->name, log_sys.get_lsn());
+	}
 	const uint32_t pages_in_MiB = node->size
 		& ~uint32_t((1U << (20U - srv_page_size_shift)) - 1);
 
@@ -1672,6 +1677,10 @@ fil_space_t *fil_space_t::drop(uint32_t id, pfs_os_file_t *detached_handle)
     if (FSP_FLAGS_HAS_DATA_DIR(space->flags))
       RemoteDatafile::delete_link_file(space->name());
 
+    if (ps_is_enabled() && !space->is_temporary())
+      (void)ps_send_space_meta(id, space->size, true,
+                               space->chain.start->name, mtr.commit_lsn());
+
     os_file_delete(innodb_data_file_key, space->chain.start->name);
   }
 
@@ -1906,6 +1915,8 @@ dberr_t fil_space_t::rename(const char *path, bool log, bool replace) noexcept
     ut_free(chain.start->name);
     chain.start->name= mem_strdup(path);
     mysql_mutex_unlock(&fil_system.mutex);
+    if (ps_is_enabled() && !is_temporary())
+      (void)ps_send_space_meta(id, size, false, path, log_sys.get_lsn());
     return DB_SUCCESS;
   }
 
@@ -1954,7 +1965,11 @@ dberr_t fil_space_t::rename(const char *path, bool log, bool replace) noexcept
   mtr_t mtr{nullptr};
   mtr.start();
   mtr.log_file_op(FILE_RENAME, id, old_path, path);
-  return mtr.commit_file(*this, path) ? DB_SUCCESS : DB_ERROR;
+  if (!mtr.commit_file(*this, path))
+    return DB_ERROR;
+  if (ps_is_enabled() && !is_temporary())
+    (void)ps_send_space_meta(id, size, false, path, mtr.commit_lsn());
+  return DB_SUCCESS;
 }
 
 /** Create a tablespace file.
@@ -2139,6 +2154,13 @@ func_exit:
 		space->release();
 	}
 	mysql_mutex_unlock(&fil_system.mutex);
+	if (ps_is_enabled() && !space->is_temporary()) {
+		(void)os_file_write_func(IORequestWrite, path, file,
+					 header[0]->page.frame, 0,
+					 srv_page_size);
+		(void)ps_send_space_meta(space_id, size, false, path,
+					 log_sys.get_lsn());
+	}
 	fil_crypt_threads_signal();
 	goto func_exit;
 }
@@ -2824,7 +2846,9 @@ fil_io_t fil_space_t::io(const IORequest &type, os_offset_t offset, size_t len,
 
 	fil_node_t* node= UT_LIST_GET_FIRST(chain);
 	ut_ad(node);
-	ulint p = static_cast<ulint>(offset >> srv_page_size_shift);
+	const uint32_t logical_page_no =
+		static_cast<uint32_t>(offset >> srv_page_size_shift);
+	ulint p = logical_page_no;
 	dberr_t err;
 
 	if (type.type == IORequest::READ_ASYNC && is_stopping()) {
@@ -2890,6 +2914,68 @@ io_error:
 			err = DB_SUCCESS;
 		}
 		goto release_sync_write;
+	} else if (ps_is_enabled() && !is_temporary()) {
+		if (type.is_write()) {
+			uint64_t page_lsn = mach_read_from_8(
+				static_cast<const byte*>(buf) + FIL_PAGE_LSN);
+			const uint64_t cur_lsn = log_sys.get_lsn();
+			if (page_lsn == 0 || page_lsn < cur_lsn) {
+				page_lsn = std::max<uint64_t>(
+					page_lsn, log_sys.get_flushed_lsn());
+			}
+			err = ps_put_page(id, logical_page_no, page_lsn,
+					  buf, len);
+			if (err == DB_SUCCESS && logical_page_no == 0) {
+				(void)os_file_write_func(
+					type, node->name, node->handle,
+					buf, offset, len);
+				(void)ps_send_space_meta(
+					id, size, false, node->name, page_lsn);
+			}
+			if (type.is_async()) {
+				IORequest{bpage, type.slot, node, type.type}
+					.write_complete(err == DB_SUCCESS
+							? 0 : EIO);
+				return {err, node};
+			}
+			if (err == DB_SUCCESS) {
+				goto release_sync_write;
+			}
+			goto release;
+		} else {
+			bool found = false;
+			err = ps_get_page(id, logical_page_no, srv_read_lsn,
+					  buf, len, &found);
+			if (err == DB_SUCCESS && !found) {
+				if (logical_page_no == 0) {
+					err = os_file_read_func(
+						type, node->handle, buf,
+						offset, len, nullptr);
+					if (err == DB_SUCCESS) {
+						uint64_t p0_lsn =
+							mach_read_from_8(
+								static_cast<const byte*>(buf)
+								+ FIL_PAGE_LSN);
+						if (!p0_lsn) {
+							p0_lsn = log_sys.get_lsn();
+						}
+						(void)ps_put_page(
+							id, 0, p0_lsn, buf, len);
+						(void)ps_send_space_meta(
+							id, size, false,
+							node->name, p0_lsn);
+					}
+				} else {
+					memset(buf, 0, len);
+				}
+			}
+			if (type.is_async()) {
+				IORequest{bpage, type.slot, node, type.type}
+					.read_complete(err == DB_SUCCESS
+						       ? 0 : EIO);
+				return {err, node};
+			}
+		}
 	} else {
 		/* Queue the aio request */
 		err = os_aio(IORequest{bpage, type.slot, node, type.type},
