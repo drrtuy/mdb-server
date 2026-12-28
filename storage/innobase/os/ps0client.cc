@@ -69,6 +69,7 @@ struct CachedSpaceMeta {
 };
 
 std::mutex g_redo_mutex;
+int g_redo_fd = -1;
 std::unordered_map<uint64_t, std::vector<uint8_t>> g_page_shadow;
 std::unordered_map<uint64_t, StagedFrame> g_staged_frames;
 std::unordered_map<uint32_t, CachedSpaceMeta> g_space_meta_cache;
@@ -155,6 +156,31 @@ int ps_ensure_connected() noexcept {
   }
   tls_sock.fd = fd;
   return fd;
+}
+
+int ps_ensure_redo_connected() noexcept {
+  if (!ps_is_enabled()) return -1;
+  if (g_redo_fd >= 0) return g_redo_fd;
+
+  int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, srv_pageserver_socket, sizeof(addr.sun_path) - 1);
+  if (::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  g_redo_fd = fd;
+  return fd;
+}
+
+void ps_reset_redo_socket() noexcept {
+  if (g_redo_fd >= 0) {
+    ::close(g_redo_fd);
+    g_redo_fd = -1;
+  }
 }
 
 void stamp_full_crc32_page(uint8_t *page, size_t len) noexcept {
@@ -279,59 +305,6 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
     return DB_SUCCESS;
   }
 
-  std::vector<StagedRedoRecord> batch;
-  uint64_t eff_cpl = cpl_lsn;
-  {
-    std::lock_guard<std::mutex> g(g_redo_mutex);
-    if (g_staged_frames.empty() && !force_view) {
-      return DB_SUCCESS;
-    }
-    batch.reserve(g_staged_frames.size());
-    for (auto &kv : g_staged_frames) {
-      const uint64_t key = kv.first;
-      const uint32_t space_id = static_cast<uint32_t>(key >> 32);
-      const uint32_t page_no = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
-      const uint64_t rec_lsn = kv.second.lsn;
-      std::vector<uint8_t> &stamped = kv.second.frame;
-      const size_t len = stamped.size();
-      if (len >= FIL_PAGE_LSN + 8 &&
-          mach_read_from_8(stamped.data() + FIL_PAGE_LSN) == 0 && rec_lsn > 0) {
-        mach_write_to_8(stamped.data() + FIL_PAGE_LSN, rec_lsn);
-      }
-      stamp_full_crc32_page(stamped.data(), len);
-
-      std::vector<uint8_t> ops;
-      ops.reserve(256);
-      auto it = g_page_shadow.find(key);
-      if (it == g_page_shadow.end() || it->second.size() != len) {
-        ops.push_back(PS_PHYS_INIT_PAGE);
-        append_u32_le(ops, static_cast<uint32_t>(len));
-        std::vector<uint8_t> init_base(len, 0);
-        if (len >= 38) {
-          mach_write_to_4(init_base.data() + 4, page_no);
-          memset(init_base.data() + 8, 0xFF, 8);
-          mach_write_to_4(init_base.data() + 34, space_id);
-        }
-        encode_phys_diff_ops(init_base.data(), stamped.data(), len, ops);
-        if (g_page_shadow.size() >= srv_pageserver_staged_pages * 4) {
-          g_page_shadow.clear();
-        }
-        g_page_shadow[key] = std::move(stamped);
-      } else {
-        encode_phys_diff_ops(it->second.data(), stamped.data(), len, ops);
-        it->second = std::move(stamped);
-      }
-      if (!ops.empty()) {
-        batch.push_back(StagedRedoRecord{
-            space_id, page_no, rec_lsn, PS_REDO_REC_OPS, std::move(ops)});
-      }
-    }
-    g_staged_frames.clear();
-    if (g_max_staged_lsn > eff_cpl) {
-      eff_cpl = g_max_staged_lsn;
-    }
-  }
-
   trx_ids_t active_ids;
   trx_id_t max_trx_id = trx_sys.get_max_trx_id();
   trx_id_t up_limit_id = max_trx_id;
@@ -343,6 +316,60 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
     } else {
       up_limit_id = max_trx_id;
     }
+  }
+
+  /* Hold g_redo_mutex across delta encoding AND socket transmission so that
+  dependent delta batches can never arrive at mdb_pageserver out of order. */
+  std::lock_guard<std::mutex> g(g_redo_mutex);
+  if (g_staged_frames.empty() && !force_view) {
+    return DB_SUCCESS;
+  }
+
+  std::vector<StagedRedoRecord> batch;
+  uint64_t eff_cpl = cpl_lsn;
+  batch.reserve(g_staged_frames.size());
+  for (auto &kv : g_staged_frames) {
+    const uint64_t key = kv.first;
+    const uint32_t space_id = static_cast<uint32_t>(key >> 32);
+    const uint32_t page_no = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+    const uint64_t rec_lsn = kv.second.lsn;
+    std::vector<uint8_t> &stamped = kv.second.frame;
+    const size_t len = stamped.size();
+    if (len >= FIL_PAGE_LSN + 8 &&
+        mach_read_from_8(stamped.data() + FIL_PAGE_LSN) == 0 && rec_lsn > 0) {
+      mach_write_to_8(stamped.data() + FIL_PAGE_LSN, rec_lsn);
+    }
+    stamp_full_crc32_page(stamped.data(), len);
+
+    std::vector<uint8_t> ops;
+    ops.reserve(256);
+    auto it = g_page_shadow.find(key);
+    if (it == g_page_shadow.end() || it->second.size() != len) {
+      ops.push_back(PS_PHYS_INIT_PAGE);
+      append_u32_le(ops, static_cast<uint32_t>(len));
+      std::vector<uint8_t> init_base(len, 0);
+      if (len >= 38) {
+        mach_write_to_4(init_base.data() + 4, page_no);
+        memset(init_base.data() + 8, 0xFF, 8);
+        mach_write_to_4(init_base.data() + 34, space_id);
+      }
+      encode_phys_diff_ops(init_base.data(), stamped.data(), len, ops);
+      if (g_page_shadow.size() >= srv_pageserver_staged_pages * 8) {
+        g_page_shadow.erase(g_page_shadow.begin());
+      }
+      g_page_shadow[key] = std::move(stamped);
+    } else {
+      encode_phys_diff_ops(it->second.data(), stamped.data(), len, ops);
+      it->second = std::move(stamped);
+    }
+    if (!ops.empty()) {
+      batch.push_back(StagedRedoRecord{
+          space_id, page_no, rec_lsn, PS_REDO_REC_OPS, std::move(ops)});
+    }
+  }
+  g_staged_frames.clear();
+  if (g_max_staged_lsn > eff_cpl) {
+    eff_cpl = g_max_staged_lsn;
   }
 
   std::vector<uint8_t> payload;
@@ -375,7 +402,7 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
   }
 
   for (int attempt = 0; attempt < 2; ++attempt) {
-    int fd = ps_ensure_connected();
+    int fd = ps_ensure_redo_connected();
     if (fd < 0) return DB_IO_ERROR;
 
     PsRequestHeader req{};
@@ -389,12 +416,12 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
     uint64_t min_replica_trx = 0;
     if (!ps_writev2(fd, &req, sizeof(req), payload.data(), payload.size()) ||
         !ps_read_all(fd, &resp, sizeof(resp)) || resp.magic != PS_MAGIC) {
-      tls_sock.reset();
+      ps_reset_redo_socket();
       continue;
     }
     if (resp.payload_len >= 8) {
       if (!ps_read_all(fd, &min_replica_trx, 8)) {
-        tls_sock.reset();
+        ps_reset_redo_socket();
         continue;
       }
       size_t rem = resp.payload_len - 8;
@@ -403,7 +430,7 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
       while (rem > 0) {
         size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
         if (!ps_read_all(fd, drain, chunk)) {
-          tls_sock.reset();
+          ps_reset_redo_socket();
           drain_ok = false;
           break;
         }
@@ -414,7 +441,7 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
     } else if (resp.payload_len > 0) {
       uint8_t drain[8];
       if (!ps_read_all(fd, drain, resp.payload_len)) {
-        tls_sock.reset();
+        ps_reset_redo_socket();
         continue;
       }
     }
@@ -638,8 +665,8 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
       std::lock_guard<std::mutex> g(g_redo_mutex);
       const uint64_t key = make_page_key(space_id, page_no);
       if (g_page_shadow.find(key) == g_page_shadow.end()) {
-        if (g_page_shadow.size() >= srv_pageserver_staged_pages * 4) {
-          g_page_shadow.clear();
+        if (g_page_shadow.size() >= srv_pageserver_staged_pages * 8) {
+          g_page_shadow.erase(g_page_shadow.begin());
         }
         g_page_shadow.emplace(
             key, std::vector<uint8_t>(static_cast<const uint8_t *>(buf),
