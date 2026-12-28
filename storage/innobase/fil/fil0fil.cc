@@ -2155,9 +2155,10 @@ func_exit:
 	}
 	mysql_mutex_unlock(&fil_system.mutex);
 	if (ps_is_enabled() && !space->is_temporary()) {
-		(void)os_file_write_func(IORequestWrite, path, file,
-					 header[0]->page.frame, 0,
-					 srv_page_size);
+		dberr_t werr = os_file_write_func(IORequestWrite, path, file,
+						  header[0]->page.frame, 0,
+						  srv_page_size);
+		(void)werr;
 		(void)ps_send_space_meta(space_id, size, false, path,
 					 log_sys.get_lsn());
 	}
@@ -2932,9 +2933,10 @@ io_error:
 						  buf, len);
 			}
 			if (err == DB_SUCCESS && logical_page_no == 0) {
-				(void)os_file_write_func(
+				dberr_t werr = os_file_write_func(
 					type, node->name, node->handle,
 					buf, offset, len);
+				(void)werr;
 				(void)ps_send_space_meta(
 					id, size, false, node->name, page_lsn);
 			}

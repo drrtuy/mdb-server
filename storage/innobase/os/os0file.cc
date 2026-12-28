@@ -3647,7 +3647,8 @@ bool fil_node_t::read_page0(const byte *dpage, bool no_lsn) noexcept
       if (ps_get_page(space->id, 0, srv_read_lsn, apage, psize, &ps_found) ==
           DB_SUCCESS && ps_found)
       {
-        (void)os_file_write_func(IORequestWrite, name, handle, apage, 0, psize);
+        dberr_t werr = os_file_write_func(IORequestWrite, name, handle, apage, 0, psize);
+        (void)werr;
       }
     }
     if (!ps_found &&

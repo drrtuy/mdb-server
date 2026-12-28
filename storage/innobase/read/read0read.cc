@@ -273,4 +273,9 @@ void trx_sys_t::clone_oldest_view(ReadViewBase *view) const
   trx_list.for_each([view](const trx_t &trx) {
                       trx.read_view.append_to(view);
 		    });
+  if (ps_aurora_mode_enabled())
+  {
+    if (const uint64_t min_rep = ps_get_min_replica_trx_id())
+      view->clamp_low_limit_id(min_rep);
+  }
 }

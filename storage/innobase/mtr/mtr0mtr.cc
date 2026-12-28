@@ -341,8 +341,12 @@ void mtr_t::release_unlogged()
               slot.type == MTR_MEMO_PAGE_SX_MODIFY);
         ut_ad(block->page.id() < end_page_id);
         if (ps_aurora_mode_enabled() && block->page.id().space() < SRV_TMP_SPACE_ID)
+        {
+          const lsn_t cur_lsn= log_sys.get_lsn();
+          mach_write_to_8(block->page.frame + FIL_PAGE_LSN, cur_lsn);
           ps_stage_redo_page(block->page.id().space(), block->page.id().page_no(),
-                             log_sys.get_lsn(), block->page.frame, srv_page_size);
+                             cur_lsn, block->page.frame, srv_page_size);
+        }
         insert_imported(block);
       }
 
