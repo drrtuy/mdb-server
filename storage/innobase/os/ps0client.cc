@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -72,6 +73,7 @@ std::unordered_map<uint64_t, std::vector<uint8_t>> g_page_shadow;
 std::unordered_map<uint64_t, StagedFrame> g_staged_frames;
 std::unordered_map<uint32_t, CachedSpaceMeta> g_space_meta_cache;
 uint64_t g_max_staged_lsn = 0;
+std::atomic<uint64_t> g_min_replica_trx_id{0};
 
 std::mutex g_replica_mutex;
 uint64_t g_replica_seen_lsn = 0;
@@ -292,6 +294,10 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
       const uint64_t rec_lsn = kv.second.lsn;
       std::vector<uint8_t> &stamped = kv.second.frame;
       const size_t len = stamped.size();
+      if (len >= FIL_PAGE_LSN + 8 &&
+          mach_read_from_8(stamped.data() + FIL_PAGE_LSN) == 0 && rec_lsn > 0) {
+        mach_write_to_8(stamped.data() + FIL_PAGE_LSN, rec_lsn);
+      }
       stamp_full_crc32_page(stamped.data(), len);
 
       std::vector<uint8_t> ops;
@@ -307,6 +313,9 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
           mach_write_to_4(init_base.data() + 34, space_id);
         }
         encode_phys_diff_ops(init_base.data(), stamped.data(), len, ops);
+        if (g_page_shadow.size() >= srv_pageserver_staged_pages * 4) {
+          g_page_shadow.clear();
+        }
         g_page_shadow[key] = std::move(stamped);
       } else {
         encode_phys_diff_ops(it->second.data(), stamped.data(), len, ops);
@@ -384,11 +393,38 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
       continue;
     }
     if (resp.payload_len >= 8) {
-      (void)ps_read_all(fd, &min_replica_trx, 8);
+      if (!ps_read_all(fd, &min_replica_trx, 8)) {
+        tls_sock.reset();
+        continue;
+      }
+      size_t rem = resp.payload_len - 8;
+      uint8_t drain[256];
+      bool drain_ok = true;
+      while (rem > 0) {
+        size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
+        if (!ps_read_all(fd, drain, chunk)) {
+          tls_sock.reset();
+          drain_ok = false;
+          break;
+        }
+        rem -= chunk;
+      }
+      if (!drain_ok) continue;
+      g_min_replica_trx_id.store(min_replica_trx, std::memory_order_relaxed);
+    } else if (resp.payload_len > 0) {
+      uint8_t drain[8];
+      if (!ps_read_all(fd, drain, resp.payload_len)) {
+        tls_sock.reset();
+        continue;
+      }
     }
     return resp.status == PS_STATUS_OK ? DB_SUCCESS : DB_IO_ERROR;
   }
   return DB_IO_ERROR;
+}
+
+uint64_t ps_get_min_replica_trx_id() noexcept {
+  return g_min_replica_trx_id.load(std::memory_order_relaxed);
 }
 
 void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
@@ -426,7 +462,7 @@ void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
     req.lsn = g_replica_seen_lsn;
     req.payload_len = 8;
 
-    uint64_t oldest_view_trx = 0;
+    uint64_t oldest_view_trx = g_cached_up_limit_id;
     PsResponseHeader resp{};
     if (!ps_writev2(fd, &req, sizeof(req), &oldest_view_trx, 8) ||
         !ps_read_all(fd, &resp, sizeof(resp)) || resp.magic != PS_MAGIC ||
@@ -456,10 +492,12 @@ void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
 
     if (hdr.cpl_lsn > g_replica_seen_lsn) {
       srv_read_lsn = hdr.cpl_lsn;
+      std::vector<uint8_t> tmp_frame(srv_page_size);
       for (uint32_t i = 0; i < hdr.n_invalidated_pages; ++i) {
         const uint32_t sid = pages_ptr[i].space_id;
         const uint32_t pno = pages_ptr[i].page_no;
-        if (fil_space_t *space = fil_space_get(sid)) {
+        mysql_mutex_lock(&fil_system.mutex);
+        if (fil_space_t *space = fil_space_get_by_id(sid)) {
           if (pno + 1 > space->size) {
             space->size = pno + 1;
             if (fil_node_t *node = UT_LIST_GET_FIRST(space->chain)) {
@@ -472,15 +510,25 @@ void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
             }
           }
         }
+        mysql_mutex_unlock(&fil_system.mutex);
+
         const page_id_t pid(sid, pno);
         buf_pool_t::hash_chain &chain = buf_pool.page_hash.cell_get(pid.fold());
+        if (!buf_pool.page_hash_contains(pid, chain)) {
+          continue;
+        }
+        bool found = false;
+        if (ps_get_page(sid, pno, hdr.cpl_lsn, tmp_frame.data(),
+                        srv_page_size, &found) != DB_SUCCESS || !found) {
+          continue;
+        }
         page_hash_latch &hash_lock = buf_pool.page_hash.lock_get(chain);
         hash_lock.lock_shared();
         buf_page_t *bpage = buf_pool.page_hash.get(pid, chain);
         if (bpage && bpage->frame) {
-          bool found = false;
-          (void)ps_get_page(sid, pno, hdr.cpl_lsn, bpage->frame,
-                            srv_page_size, &found);
+          bpage->lock.x_lock();
+          memcpy(bpage->frame, tmp_frame.data(), srv_page_size);
+          bpage->lock.x_unlock();
         }
         hash_lock.unlock_shared();
       }
@@ -513,7 +561,9 @@ void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
 dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
                     void *buf, size_t len, bool *found) noexcept {
   *found = false;
-  if (ps_aurora_mode_enabled() && (req_lsn == 0 || req_lsn == ~0ULL)) {
+  const uint64_t eff_req_lsn =
+      (req_lsn == 0 || req_lsn == ~0ULL) ? srv_read_lsn : req_lsn;
+  if (ps_aurora_mode_enabled() && eff_req_lsn == ~0ULL) {
     std::lock_guard<std::mutex> g(g_redo_mutex);
     const uint64_t key = make_page_key(space_id, page_no);
     auto it = g_staged_frames.find(key);
@@ -540,7 +590,7 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
     req.timeline_id = srv_timeline_id;
     req.space_id = space_id;
     req.page_no = page_no;
-    req.lsn = (req_lsn == 0 || req_lsn == ~0ULL) ? srv_read_lsn : req_lsn;
+    req.lsn = eff_req_lsn;
     req.payload_len = static_cast<uint32_t>(len);
 
     PsResponseHeader resp{};
@@ -584,10 +634,13 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
         rem -= chunk;
       }
     }
-    if (ps_aurora_mode_enabled() && len == 16384) {
+    if (ps_aurora_mode_enabled() && len == 16384 && eff_req_lsn == ~0ULL) {
       std::lock_guard<std::mutex> g(g_redo_mutex);
       const uint64_t key = make_page_key(space_id, page_no);
       if (g_page_shadow.find(key) == g_page_shadow.end()) {
+        if (g_page_shadow.size() >= srv_pageserver_staged_pages * 4) {
+          g_page_shadow.clear();
+        }
         g_page_shadow.emplace(
             key, std::vector<uint8_t>(static_cast<const uint8_t *>(buf),
                                       static_cast<const uint8_t *>(buf) + len));
@@ -640,6 +693,22 @@ dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
   }
   {
     std::lock_guard<std::mutex> g(g_redo_mutex);
+    if (deleted) {
+      for (auto it = g_page_shadow.begin(); it != g_page_shadow.end(); ) {
+        if (static_cast<uint32_t>(it->first >> 32) == space_id) {
+          it = g_page_shadow.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = g_staged_frames.begin(); it != g_staged_frames.end(); ) {
+        if (static_cast<uint32_t>(it->first >> 32) == space_id) {
+          it = g_staged_frames.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
     auto it = g_space_meta_cache.find(space_id);
     const char *p = rel_path ? rel_path : "";
     if (!deleted && it != g_space_meta_cache.end() && !it->second.deleted &&
@@ -648,7 +717,7 @@ dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
       return DB_SUCCESS;
     }
     auto &entry = g_space_meta_cache[space_id];
-    entry.size_in_pages = std::max(entry.size_in_pages, size_in_pages);
+    entry.size_in_pages = deleted ? 0 : std::max(entry.size_in_pages, size_in_pages);
     entry.deleted = deleted;
     if (p[0] != '\0') {
       entry.rel_path = p;

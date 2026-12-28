@@ -44,6 +44,8 @@ void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
                                    uint64_t *out_up_limit_id,
                                    void *out_trx_ids_vec) noexcept;
 
+uint64_t ps_get_min_replica_trx_id() noexcept;
+
 dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
                            bool deleted, const char *rel_path,
                            uint64_t lsn) noexcept;
