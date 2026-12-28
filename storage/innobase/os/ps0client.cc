@@ -1,5 +1,11 @@
 #include "univ.i"
 #include "ps0client.h"
+#include "buf0buf.h"
+#include "fil0fil.h"
+#include "fsp0fsp.h"
+#include "mach0data.h"
+#include "trx0sys.h"
+#include <my_sys.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,7 +18,18 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
 namespace {
+
+inline uint64_t make_page_key(uint32_t space_id, uint32_t page_no) noexcept {
+  return (static_cast<uint64_t>(space_id) << 32) | page_no;
+}
 
 struct ThreadSocket {
   int fd = -1;
@@ -30,6 +47,38 @@ struct ThreadSocket {
 };
 
 thread_local ThreadSocket tls_sock;
+
+struct StagedRedoRecord {
+  uint32_t space_id;
+  uint32_t page_no;
+  uint64_t lsn;
+  uint8_t rec_kind;
+  std::vector<uint8_t> data;
+};
+
+struct StagedFrame {
+  uint64_t lsn = 0;
+  std::vector<uint8_t> frame;
+};
+
+struct CachedSpaceMeta {
+  uint32_t size_in_pages = 0;
+  bool deleted = false;
+  std::string rel_path;
+};
+
+std::mutex g_redo_mutex;
+std::unordered_map<uint64_t, std::vector<uint8_t>> g_page_shadow;
+std::unordered_map<uint64_t, StagedFrame> g_staged_frames;
+std::unordered_map<uint32_t, CachedSpaceMeta> g_space_meta_cache;
+uint64_t g_max_staged_lsn = 0;
+
+std::mutex g_replica_mutex;
+uint64_t g_replica_seen_lsn = 0;
+std::chrono::steady_clock::time_point g_replica_last_poll{};
+uint64_t g_cached_max_trx_id = 0;
+uint64_t g_cached_up_limit_id = 0;
+std::vector<uint64_t> g_cached_active_ids;
 
 bool ps_write_all(int fd, const void *buf, size_t len) noexcept {
   const uint8_t *p = static_cast<const uint8_t *>(buf);
@@ -106,11 +155,381 @@ int ps_ensure_connected() noexcept {
   return fd;
 }
 
+void stamp_full_crc32_page(uint8_t *page, size_t len) noexcept {
+  if (len < 64) return;
+  bool all_zero = true;
+  for (size_t i = 0; i < len; ++i) {
+    if (page[i] != 0) {
+      all_zero = false;
+      break;
+    }
+  }
+  if (all_zero) return;
+  memcpy(page + len - FIL_PAGE_FCRC32_END_LSN, page + FIL_PAGE_LSN + 4, 4);
+  const size_t payload = len - FIL_PAGE_FCRC32_CHECKSUM;
+  mach_write_to_4(page + payload, my_crc32c(0, page, payload));
+}
+
+void append_u16_le(std::vector<uint8_t> &out, uint16_t val) {
+  out.push_back(static_cast<uint8_t>(val & 0xFF));
+  out.push_back(static_cast<uint8_t>((val >> 8) & 0xFF));
+}
+
+void append_u32_le(std::vector<uint8_t> &out, uint32_t val) {
+  out.push_back(static_cast<uint8_t>(val & 0xFF));
+  out.push_back(static_cast<uint8_t>((val >> 8) & 0xFF));
+  out.push_back(static_cast<uint8_t>((val >> 16) & 0xFF));
+  out.push_back(static_cast<uint8_t>((val >> 24) & 0xFF));
+}
+
+void encode_phys_diff_ops(const uint8_t *base, const uint8_t *target,
+                          size_t page_len, std::vector<uint8_t> &ops) {
+  size_t i = 0;
+  while (i < page_len) {
+    if (base[i] == target[i]) {
+      ++i;
+      continue;
+    }
+    size_t start = i;
+    while (i < page_len) {
+      size_t same_run = 0;
+      while (i + same_run < page_len &&
+             base[i + same_run] == target[i + same_run] &&
+             same_run < 8) {
+        ++same_run;
+      }
+      if (same_run >= 8 || (i - start) >= 32768) {
+        break;
+      }
+      i += same_run ? same_run : 1;
+    }
+    size_t chunk_len = i - start;
+    uint8_t first_b = target[start];
+    bool all_same = (chunk_len >= 16);
+    if (all_same) {
+      for (size_t k = 1; k < chunk_len; ++k) {
+        if (target[start + k] != first_b) {
+          all_same = false;
+          break;
+        }
+      }
+    }
+    if (all_same) {
+      ops.push_back(PS_PHYS_MEMSET);
+      append_u16_le(ops, static_cast<uint16_t>(start));
+      append_u16_le(ops, static_cast<uint16_t>(chunk_len));
+      ops.push_back(first_b);
+    } else {
+      ops.push_back(PS_PHYS_WRITE);
+      append_u16_le(ops, static_cast<uint16_t>(start));
+      append_u16_le(ops, static_cast<uint16_t>(chunk_len));
+      ops.insert(ops.end(), target + start, target + start + chunk_len);
+    }
+  }
+}
+
 }  // namespace
+
+bool ps_has_shadow_page(uint32_t space_id, uint32_t page_no) noexcept {
+  std::lock_guard<std::mutex> g(g_redo_mutex);
+  const uint64_t key = make_page_key(space_id, page_no);
+  return g_page_shadow.find(key) != g_page_shadow.end() ||
+         g_staged_frames.find(key) != g_staged_frames.end();
+}
+
+void ps_stage_redo_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
+                        const void *buf, size_t len) noexcept {
+  if (!ps_is_enabled() || srv_pageserver_replica || !buf || len == 0 || len > 65536) {
+    return;
+  }
+  uint64_t eff_lsn = lsn;
+  if (eff_lsn == 0 && len >= FIL_PAGE_LSN + 8) {
+    eff_lsn = mach_read_from_8(static_cast<const uint8_t *>(buf) + FIL_PAGE_LSN);
+  }
+  if (eff_lsn == 0) {
+    eff_lsn = 8204;
+  }
+
+  bool need_flush = false;
+  {
+    std::lock_guard<std::mutex> g(g_redo_mutex);
+    auto &slot = g_staged_frames[make_page_key(space_id, page_no)];
+    slot.lsn = std::max(slot.lsn, eff_lsn);
+    if (slot.frame.size() != len) {
+      slot.frame.resize(len);
+    }
+    memcpy(slot.frame.data(), buf, len);
+    if (eff_lsn > g_max_staged_lsn) {
+      g_max_staged_lsn = eff_lsn;
+    }
+    if (g_staged_frames.size() >= srv_pageserver_staged_pages) {
+      need_flush = true;
+    }
+  }
+
+  if (need_flush) {
+    (void)ps_flush_redo_up_to(eff_lsn, false);
+  }
+}
+
+dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
+  if (!ps_is_enabled() || srv_pageserver_replica) {
+    return DB_SUCCESS;
+  }
+
+  std::vector<StagedRedoRecord> batch;
+  uint64_t eff_cpl = cpl_lsn;
+  {
+    std::lock_guard<std::mutex> g(g_redo_mutex);
+    if (g_staged_frames.empty() && !force_view) {
+      return DB_SUCCESS;
+    }
+    batch.reserve(g_staged_frames.size());
+    for (auto &kv : g_staged_frames) {
+      const uint64_t key = kv.first;
+      const uint32_t space_id = static_cast<uint32_t>(key >> 32);
+      const uint32_t page_no = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+      const uint64_t rec_lsn = kv.second.lsn;
+      std::vector<uint8_t> &stamped = kv.second.frame;
+      const size_t len = stamped.size();
+      stamp_full_crc32_page(stamped.data(), len);
+
+      std::vector<uint8_t> ops;
+      ops.reserve(256);
+      auto it = g_page_shadow.find(key);
+      if (it == g_page_shadow.end() || it->second.size() != len) {
+        ops.push_back(PS_PHYS_INIT_PAGE);
+        append_u32_le(ops, static_cast<uint32_t>(len));
+        std::vector<uint8_t> init_base(len, 0);
+        if (len >= 38) {
+          mach_write_to_4(init_base.data() + 4, page_no);
+          memset(init_base.data() + 8, 0xFF, 8);
+          mach_write_to_4(init_base.data() + 34, space_id);
+        }
+        encode_phys_diff_ops(init_base.data(), stamped.data(), len, ops);
+        g_page_shadow[key] = std::move(stamped);
+      } else {
+        encode_phys_diff_ops(it->second.data(), stamped.data(), len, ops);
+        it->second = std::move(stamped);
+      }
+      if (!ops.empty()) {
+        batch.push_back(StagedRedoRecord{
+            space_id, page_no, rec_lsn, PS_REDO_REC_OPS, std::move(ops)});
+      }
+    }
+    g_staged_frames.clear();
+    if (g_max_staged_lsn > eff_cpl) {
+      eff_cpl = g_max_staged_lsn;
+    }
+  }
+
+  trx_ids_t active_ids;
+  trx_id_t max_trx_id = trx_sys.get_max_trx_id();
+  trx_id_t up_limit_id = max_trx_id;
+  if (max_trx_id > 0) {
+    (void)trx_sys.snapshot_ids(active_ids, max_trx_id);
+    if (!active_ids.empty()) {
+      std::sort(active_ids.begin(), active_ids.end());
+      up_limit_id = active_ids.front();
+    } else {
+      up_limit_id = max_trx_id;
+    }
+  }
+
+  std::vector<uint8_t> payload;
+  payload.reserve(sizeof(PsPutRedoHeader) + active_ids.size() * 8 + batch.size() * 128);
+  PsPutRedoHeader rhdr{};
+  rhdr.max_trx_id = max_trx_id;
+  rhdr.up_limit_id = up_limit_id;
+  rhdr.n_active_trx = static_cast<uint32_t>(active_ids.size());
+  rhdr.n_page_records = static_cast<uint32_t>(batch.size());
+  payload.insert(payload.end(),
+                 reinterpret_cast<const uint8_t *>(&rhdr),
+                 reinterpret_cast<const uint8_t *>(&rhdr) + sizeof(rhdr));
+  for (trx_id_t tid : active_ids) {
+    uint64_t v = static_cast<uint64_t>(tid);
+    payload.insert(payload.end(),
+                   reinterpret_cast<const uint8_t *>(&v),
+                   reinterpret_cast<const uint8_t *>(&v) + 8);
+  }
+  for (const auto &rec : batch) {
+    PsRedoPageRecordHeader phdr{};
+    phdr.space_id = rec.space_id;
+    phdr.page_no = rec.page_no;
+    phdr.lsn = rec.lsn;
+    phdr.rec_kind = rec.rec_kind;
+    phdr.data_len = static_cast<uint32_t>(rec.data.size());
+    payload.insert(payload.end(),
+                   reinterpret_cast<const uint8_t *>(&phdr),
+                   reinterpret_cast<const uint8_t *>(&phdr) + sizeof(phdr));
+    payload.insert(payload.end(), rec.data.begin(), rec.data.end());
+  }
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    int fd = ps_ensure_connected();
+    if (fd < 0) return DB_IO_ERROR;
+
+    PsRequestHeader req{};
+    req.magic = PS_MAGIC;
+    req.op = PS_OP_PUT_REDO;
+    req.timeline_id = srv_timeline_id;
+    req.lsn = eff_cpl;
+    req.payload_len = static_cast<uint32_t>(payload.size());
+
+    PsResponseHeader resp{};
+    uint64_t min_replica_trx = 0;
+    if (!ps_writev2(fd, &req, sizeof(req), payload.data(), payload.size()) ||
+        !ps_read_all(fd, &resp, sizeof(resp)) || resp.magic != PS_MAGIC) {
+      tls_sock.reset();
+      continue;
+    }
+    if (resp.payload_len >= 8) {
+      (void)ps_read_all(fd, &min_replica_trx, 8);
+    }
+    return resp.status == PS_STATUS_OK ? DB_SUCCESS : DB_IO_ERROR;
+  }
+  return DB_IO_ERROR;
+}
+
+void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
+                                   uint64_t *out_up_limit_id,
+                                   void *out_trx_ids_vec) noexcept {
+  if (!ps_replica_mode_enabled()) return;
+  std::lock_guard<std::mutex> g(g_replica_mutex);
+
+  auto now = std::chrono::steady_clock::now();
+  if (g_cached_max_trx_id > 0 &&
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          now - g_replica_last_poll)
+              .count() < 500) {
+    if (out_max_trx_id) *out_max_trx_id = g_cached_max_trx_id;
+    if (out_up_limit_id) *out_up_limit_id = g_cached_up_limit_id;
+    if (out_trx_ids_vec) {
+      auto *ids = static_cast<trx_ids_t *>(out_trx_ids_vec);
+      ids->clear();
+      for (uint64_t tid : g_cached_active_ids) {
+        ids->push_back(tid);
+      }
+    }
+    return;
+  }
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    int fd = ps_ensure_connected();
+    if (fd < 0) return;
+
+    PsRequestHeader req{};
+    req.magic = PS_MAGIC;
+    req.op = PS_OP_POLL_UPDATES;
+    req.timeline_id = srv_timeline_id;
+    req.page_no = static_cast<uint32_t>(getpid());
+    req.lsn = g_replica_seen_lsn;
+    req.payload_len = 8;
+
+    uint64_t oldest_view_trx = 0;
+    PsResponseHeader resp{};
+    if (!ps_writev2(fd, &req, sizeof(req), &oldest_view_trx, 8) ||
+        !ps_read_all(fd, &resp, sizeof(resp)) || resp.magic != PS_MAGIC ||
+        resp.status != PS_STATUS_OK ||
+        resp.payload_len < sizeof(PsPollUpdatesHeader)) {
+      tls_sock.reset();
+      continue;
+    }
+
+    std::vector<uint8_t> buf(resp.payload_len);
+    if (!ps_read_all(fd, buf.data(), buf.size())) {
+      tls_sock.reset();
+      continue;
+    }
+
+    PsPollUpdatesHeader hdr{};
+    memcpy(&hdr, buf.data(), sizeof(hdr));
+    size_t expected = sizeof(hdr) +
+                      size_t(hdr.n_active_trx) * 8 +
+                      size_t(hdr.n_invalidated_pages) * sizeof(PsPageId);
+    if (buf.size() < expected) return;
+
+    const uint64_t *active_ptr =
+        reinterpret_cast<const uint64_t *>(buf.data() + sizeof(hdr));
+    const PsPageId *pages_ptr = reinterpret_cast<const PsPageId *>(
+        buf.data() + sizeof(hdr) + size_t(hdr.n_active_trx) * 8);
+
+    if (hdr.cpl_lsn > g_replica_seen_lsn) {
+      srv_read_lsn = hdr.cpl_lsn;
+      for (uint32_t i = 0; i < hdr.n_invalidated_pages; ++i) {
+        const uint32_t sid = pages_ptr[i].space_id;
+        const uint32_t pno = pages_ptr[i].page_no;
+        if (fil_space_t *space = fil_space_get(sid)) {
+          if (pno + 1 > space->size) {
+            space->size = pno + 1;
+            if (fil_node_t *node = UT_LIST_GET_FIRST(space->chain)) {
+              node->size = space->size;
+              if (node->is_open()) {
+                int rc = ftruncate(node->handle,
+                                   os_offset_t(space->size) << srv_page_size_shift);
+                (void)rc;
+              }
+            }
+          }
+        }
+        const page_id_t pid(sid, pno);
+        buf_pool_t::hash_chain &chain = buf_pool.page_hash.cell_get(pid.fold());
+        page_hash_latch &hash_lock = buf_pool.page_hash.lock_get(chain);
+        hash_lock.lock_shared();
+        buf_page_t *bpage = buf_pool.page_hash.get(pid, chain);
+        if (bpage && bpage->frame) {
+          bool found = false;
+          (void)ps_get_page(sid, pno, hdr.cpl_lsn, bpage->frame,
+                            srv_page_size, &found);
+        }
+        hash_lock.unlock_shared();
+      }
+      g_replica_seen_lsn = hdr.cpl_lsn;
+    }
+
+    if (hdr.max_trx_id > trx_sys.get_max_trx_id()) {
+      trx_sys.init_max_trx_id(hdr.max_trx_id);
+    }
+
+    uint64_t eff_max = hdr.max_trx_id ? hdr.max_trx_id : trx_sys.get_max_trx_id();
+    uint64_t eff_up = hdr.max_trx_id ? hdr.up_limit_id : eff_max;
+    g_cached_max_trx_id = eff_max;
+    g_cached_up_limit_id = eff_up;
+    g_cached_active_ids.assign(active_ptr, active_ptr + hdr.n_active_trx);
+    g_replica_last_poll = now;
+    if (out_max_trx_id) *out_max_trx_id = eff_max;
+    if (out_up_limit_id) *out_up_limit_id = eff_up;
+    if (out_trx_ids_vec) {
+      auto *ids = static_cast<trx_ids_t *>(out_trx_ids_vec);
+      ids->clear();
+      for (uint32_t i = 0; i < hdr.n_active_trx; ++i) {
+        ids->push_back(active_ptr[i]);
+      }
+    }
+    return;
+  }
+}
 
 dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
                     void *buf, size_t len, bool *found) noexcept {
   *found = false;
+  if (ps_aurora_mode_enabled() && (req_lsn == 0 || req_lsn == ~0ULL)) {
+    std::lock_guard<std::mutex> g(g_redo_mutex);
+    const uint64_t key = make_page_key(space_id, page_no);
+    auto it = g_staged_frames.find(key);
+    if (it != g_staged_frames.end() && it->second.frame.size() == len) {
+      stamp_full_crc32_page(it->second.frame.data(), len);
+      memcpy(buf, it->second.frame.data(), len);
+      *found = true;
+      return DB_SUCCESS;
+    }
+    auto sit = g_page_shadow.find(key);
+    if (sit != g_page_shadow.end() && sit->second.size() == len) {
+      memcpy(buf, sit->second.data(), len);
+      *found = true;
+      return DB_SUCCESS;
+    }
+  }
   for (int attempt = 0; attempt < 2; ++attempt) {
     int fd = ps_ensure_connected();
     if (fd < 0) return DB_IO_ERROR;
@@ -165,6 +584,15 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
         rem -= chunk;
       }
     }
+    if (ps_aurora_mode_enabled() && len == 16384) {
+      std::lock_guard<std::mutex> g(g_redo_mutex);
+      const uint64_t key = make_page_key(space_id, page_no);
+      if (g_page_shadow.find(key) == g_page_shadow.end()) {
+        g_page_shadow.emplace(
+            key, std::vector<uint8_t>(static_cast<const uint8_t *>(buf),
+                                      static_cast<const uint8_t *>(buf) + len));
+      }
+    }
     *found = true;
     return DB_SUCCESS;
   }
@@ -173,6 +601,13 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
 
 dberr_t ps_put_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
                     const void *buf, size_t len) noexcept {
+  if (srv_pageserver_replica) {
+    return DB_SUCCESS;
+  }
+  if (ps_aurora_mode_enabled()) {
+    ps_stage_redo_page(space_id, page_no, lsn, buf, len);
+    return DB_SUCCESS;
+  }
   for (int attempt = 0; attempt < 2; ++attempt) {
     int fd = ps_ensure_connected();
     if (fd < 0) return DB_IO_ERROR;
@@ -200,6 +635,25 @@ dberr_t ps_put_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
 dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
                            bool deleted, const char *rel_path,
                            uint64_t lsn) noexcept {
+  if (srv_pageserver_replica) {
+    return DB_SUCCESS;
+  }
+  {
+    std::lock_guard<std::mutex> g(g_redo_mutex);
+    auto it = g_space_meta_cache.find(space_id);
+    const char *p = rel_path ? rel_path : "";
+    if (!deleted && it != g_space_meta_cache.end() && !it->second.deleted &&
+        it->second.size_in_pages >= size_in_pages &&
+        (p[0] == '\0' || it->second.rel_path == p)) {
+      return DB_SUCCESS;
+    }
+    auto &entry = g_space_meta_cache[space_id];
+    entry.size_in_pages = std::max(entry.size_in_pages, size_in_pages);
+    entry.deleted = deleted;
+    if (p[0] != '\0') {
+      entry.rel_path = p;
+    }
+  }
   for (int attempt = 0; attempt < 2; ++attempt) {
     int fd = ps_ensure_connected();
     if (fd < 0) return DB_IO_ERROR;
@@ -233,6 +687,9 @@ dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
 
 dberr_t ps_put_frm(const char *rel_path, bool deleted, const void *frm_buf,
                    size_t frm_len, uint64_t lsn) noexcept {
+  if (srv_pageserver_replica) {
+    return DB_SUCCESS;
+  }
   for (int attempt = 0; attempt < 2; ++attempt) {
     int fd = ps_ensure_connected();
     if (fd < 0) return DB_IO_ERROR;
@@ -282,7 +739,7 @@ dberr_t ps_sync_table_frm(const char *table_path, bool deleted,
                           const void *frm_buf, size_t frm_len,
                           uint64_t lsn,
                           const char *fallback_src_table_path) noexcept {
-  if (!ps_is_enabled() || !table_path) return DB_SUCCESS;
+  if (!ps_is_enabled() || srv_pageserver_replica || !table_path) return DB_SUCCESS;
   char rel_path[PS_MAX_PATH_LEN];
   make_frm_rel_path(rel_path, sizeof(rel_path), table_path);
   if (strstr(rel_path, "#sql") != nullptr) {

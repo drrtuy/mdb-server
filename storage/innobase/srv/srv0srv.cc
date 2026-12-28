@@ -174,6 +174,9 @@ tpool::thread_pool* srv_thread_pool;
 char*		srv_pageserver_socket = nullptr;
 ulonglong	srv_timeline_id = 1;
 ulonglong	srv_read_lsn = ~0ULL;
+my_bool		srv_pageserver_aurora = TRUE;
+my_bool		srv_pageserver_replica = FALSE;
+ulong		srv_pageserver_staged_pages = 4096;
 
 /** Maximum number of times allowed to conditionally acquire
 mutex before switching to blocking wait on the mutex */

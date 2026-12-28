@@ -8,10 +8,23 @@
 extern char *srv_pageserver_socket;
 extern ulonglong srv_timeline_id;
 extern ulonglong srv_read_lsn;
+extern my_bool srv_pageserver_aurora;
+extern my_bool srv_pageserver_replica;
+extern ulong srv_pageserver_staged_pages;
 
 inline bool ps_is_enabled() noexcept
 {
   return srv_pageserver_socket != nullptr && srv_pageserver_socket[0] != '\0';
+}
+
+inline bool ps_aurora_mode_enabled() noexcept
+{
+  return ps_is_enabled() && srv_pageserver_aurora && !srv_pageserver_replica;
+}
+
+inline bool ps_replica_mode_enabled() noexcept
+{
+  return ps_is_enabled() && srv_pageserver_replica;
 }
 
 dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
@@ -19,6 +32,17 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
 
 dberr_t ps_put_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
                     const void *buf, size_t len) noexcept;
+
+void ps_stage_redo_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
+                        const void *buf, size_t len) noexcept;
+
+dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view = false) noexcept;
+
+bool ps_has_shadow_page(uint32_t space_id, uint32_t page_no) noexcept;
+
+void ps_replica_poll_and_sync_view(uint64_t *out_max_trx_id,
+                                   uint64_t *out_up_limit_id,
+                                   void *out_trx_ids_vec) noexcept;
 
 dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
                            bool deleted, const char *rel_path,
