@@ -44,6 +44,7 @@ Created 12/9/1995 Heikki Tuuri
 #include "srv0mon.h"
 #include "buf0dump.h"
 #include "log0sync.h"
+#include "ps0client.h"
 #include "log.h"
 #include "tpool.h"
 #ifdef __linux__
@@ -1914,7 +1915,7 @@ bool log_t::flush(lsn_t lsn) noexcept
 {
   ut_ad(lsn >= get_flushed_lsn());
   flush_lock.set_pending(lsn);
-  const bool success{log_write_through || log.flush()};
+  const bool success{log_write_through || ps_aurora_mode_enabled() || log.flush()};
   if (UNIV_LIKELY(success))
   {
     flushed_to_disk_lsn.store(lsn, std::memory_order_release);

@@ -635,12 +635,14 @@ inline dberr_t SysTablespace::read_lsn_and_check_flags()
 		/* Upgrade from 0-sized ib_logfile0. */
 		log_sys.last_checkpoint_lsn = mach_read_from_8(
 			first_page + 26/*FIL_PAGE_FILE_FLUSH_LSN*/);
-		if (ps_is_enabled() && log_sys.last_checkpoint_lsn < 8204) {
+		if (ps_is_enabled()) {
 			log_sys.last_checkpoint_lsn = std::max<lsn_t>(
-				ps_get_timeline_lsn(),
+				log_sys.last_checkpoint_lsn,
 				std::max<lsn_t>(
-					mach_read_from_8(first_page + FIL_PAGE_LSN),
-					8204));
+					ps_get_timeline_lsn() + 64,
+					std::max<lsn_t>(
+						mach_read_from_8(first_page + FIL_PAGE_LSN),
+						8204)));
 		}
 		if (log_sys.last_checkpoint_lsn < 8204) {
 			/* Before MDEV-14425, InnoDB had a minimum LSN

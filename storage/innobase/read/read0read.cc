@@ -29,6 +29,7 @@ Created 2/16/1997 Heikki Tuuri
 #include "srv0srv.h"
 #include "trx0sys.h"
 #include "trx0purge.h"
+#include "ps0client.h"
 
 /*
 -------------------------------------------------------------------------------
@@ -172,6 +173,15 @@ For details see: row_undo_mod_sec_is_unsafe() and row_purge_poss_sec()
 */
 inline void ReadViewBase::snapshot(trx_t *trx)
 {
+  if (ps_replica_mode_enabled())
+  {
+    uint64_t max_id = 0, up_id = 0;
+    ps_replica_poll_and_sync_view(&max_id, &up_id, &m_ids);
+    m_low_limit_id = max_id;
+    m_low_limit_no = max_id;
+    m_up_limit_id = m_ids.empty() ? m_low_limit_id : m_ids.front();
+    return;
+  }
   m_low_limit_no= trx_sys.snapshot_ids(m_ids, m_low_limit_id);
   if (m_ids.empty())
   {
@@ -234,7 +244,8 @@ void ReadView::open(trx_t *trx)
   else if (likely(!srv_read_only_mode))
   {
     m_creator_trx_id= trx->id;
-    if (trx->is_autocommit_non_locking() && empty() &&
+    if (!ps_replica_mode_enabled() &&
+        trx->is_autocommit_non_locking() && empty() &&
         low_limit_id() == trx_sys.get_max_trx_id())
       m_open.store(true, std::memory_order_relaxed);
     else

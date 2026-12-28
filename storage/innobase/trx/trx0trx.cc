@@ -50,6 +50,7 @@ Created 3/26/1996 Heikki Tuuri
 #include "ut0pool.h"
 #include "ut0vec.h"
 #include "innodb_binlog.h"
+#include "ps0client.h"
 #include "log.h"
 
 #include <set>
@@ -989,7 +990,7 @@ corrupted:
 		return err;
 	}
 
-	if (trx_sys.is_undo_empty()) {
+	if (ps_replica_mode_enabled() || trx_sys.is_undo_empty()) {
 func_exit:
 		trx_sys.recovery_prune();
 		purge_sys.clone_oldest_view<true>(nullptr);
@@ -1738,6 +1739,8 @@ TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(mtr_t *mtr)
 
   if (commit_lsn)
   {
+    if (ps_aurora_mode_enabled())
+      (void)ps_flush_redo_up_to(commit_lsn, true);
     /* Depending on the my.cnf options, we may now write the log
     buffer to the log files, making the transaction durable if the OS
     does not crash. We may also flush the log files to disk, making

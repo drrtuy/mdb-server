@@ -17203,6 +17203,9 @@ ha_innobase::external_lock(
 		} else if (trx->isolation_level <= TRX_ISO_READ_COMMITTED) {
 			trx->read_view.close();
 		}
+		if (ps_aurora_mode_enabled()) {
+			(void)ps_flush_redo_up_to(log_sys.get_lsn(), false);
+		}
 		break;
 	case F_WRLCK:
 		/* If this is a SELECT, then it is in UPDATE TABLE ...
@@ -20957,6 +20960,9 @@ static MYSQL_SYSVAR_ULONGLONG(binlog_state_interval,
 extern char *srv_pageserver_socket;
 extern ulonglong srv_timeline_id;
 extern ulonglong srv_read_lsn;
+extern my_bool srv_pageserver_aurora;
+extern my_bool srv_pageserver_replica;
+extern ulong srv_pageserver_staged_pages;
 
 static MYSQL_SYSVAR_STR(pageserver_socket, srv_pageserver_socket,
   PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
@@ -20972,6 +20978,21 @@ static MYSQL_SYSVAR_ULONGLONG(read_lsn, srv_read_lsn,
   PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
   "Upper bound LSN for InnoDB Pageserver page reads",
   NULL, NULL, ~0ULL, 1, ~0ULL, 0);
+
+static MYSQL_SYSVAR_BOOL(pageserver_aurora, srv_pageserver_aurora,
+  PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+  "Enable Aurora Redo-Shipping mode for InnoDB Pageserver",
+  NULL, NULL, TRUE);
+
+static MYSQL_SYSVAR_BOOL(pageserver_replica, srv_pageserver_replica,
+  PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+  "Run as Aurora Read Replica on the shared timeline",
+  NULL, NULL, FALSE);
+
+static MYSQL_SYSVAR_ULONG(pageserver_staged_pages, srv_pageserver_staged_pages,
+  PLUGIN_VAR_RQCMDARG,
+  "Maximum number of dirty pages coalesced in memory before flushing a redo batch to Pageserver",
+  NULL, NULL, 4096, 1, 1048576, 0);
 
 static struct st_mysql_sys_var* innobase_system_variables[]= {
   MYSQL_SYSVAR(autoextend_increment),
@@ -21164,6 +21185,9 @@ static struct st_mysql_sys_var* innobase_system_variables[]= {
   MYSQL_SYSVAR(pageserver_socket),
   MYSQL_SYSVAR(timeline_id),
   MYSQL_SYSVAR(read_lsn),
+  MYSQL_SYSVAR(pageserver_aurora),
+  MYSQL_SYSVAR(pageserver_replica),
+  MYSQL_SYSVAR(pageserver_staged_pages),
 
   NULL
 };

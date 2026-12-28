@@ -36,6 +36,7 @@ Created 11/26/1995 Heikki Tuuri
 #include "srv0start.h"
 #include "trx0trx.h"
 #include "fsp_binlog.h"
+#include "ps0client.h"
 #include "log.h"
 #include "my_cpu.h"
 
@@ -339,6 +340,9 @@ void mtr_t::release_unlogged()
         ut_ad(slot.type == MTR_MEMO_PAGE_X_MODIFY ||
               slot.type == MTR_MEMO_PAGE_SX_MODIFY);
         ut_ad(block->page.id() < end_page_id);
+        if (ps_aurora_mode_enabled() && block->page.id().space() < SRV_TMP_SPACE_ID)
+          ps_stage_redo_page(block->page.id().space(), block->page.id().page_no(),
+                             log_sys.get_lsn(), block->page.frame, srv_page_size);
         insert_imported(block);
       }
 
@@ -476,6 +480,19 @@ void mtr_t::commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
 
     mtr->commit_log_release<mmap>();
+    if (ps_aurora_mode_enabled())
+    {
+      for (auto rit= mtr->m_memo.rbegin(); rit != mtr->m_memo.rend(); ++rit)
+      {
+        if (rit->type & MTR_MEMO_MODIFY)
+        {
+          buf_block_t *b= static_cast<buf_block_t*>(rit->object);
+          if (b->page.id().space() < SRV_TMP_SPACE_ID)
+            ps_stage_redo_page(b->page.id().space(), b->page.id().page_no(),
+                               mtr->m_commit_lsn, b->page.frame, srv_page_size);
+        }
+      }
+    }
     mtr->release();
   }
   else
@@ -518,6 +535,9 @@ void mtr_t::commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept
           if (UNIV_LIKELY_NULL(bpage->zip.data))
             memcpy_aligned<8>(FIL_PAGE_LSN + bpage->zip.data,
                               FIL_PAGE_LSN + bpage->frame, 8);
+          if (ps_aurora_mode_enabled() && bpage->id().space() < SRV_TMP_SPACE_ID)
+            ps_stage_redo_page(bpage->id().space(), bpage->id().page_no(),
+                               mtr->m_commit_lsn, bpage->frame, srv_page_size);
           modified++;
         }
         switch (auto latch= slot.type & ~MTR_MEMO_MODIFY) {

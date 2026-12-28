@@ -48,6 +48,7 @@ Created 2/16/1996 Heikki Tuuri
 #include "buf0dblwr.h"
 #include "buf0dump.h"
 #include "os0file.h"
+#include "ps0client.h"
 #include "fil0fil.h"
 #include "fil0crypt.h"
 #include "fsp0fsp.h"
@@ -1826,7 +1827,7 @@ dberr_t srv_start(bool create_new_db)
 	}
 
 	/* Recreate the undo tablespaces */
-	if (!high_level_read_only && !recv_sys.rpo) {
+	if (!high_level_read_only && !recv_sys.rpo && !ps_replica_mode_enabled()) {
 		err = srv_undo_tablespaces_reinitialize();
 		if (err) {
 			return srv_init_abort(err);
@@ -1959,7 +1960,7 @@ skip_monitors:
 		      || !purge_sys.enabled());
 
 		if (srv_force_recovery < SRV_FORCE_NO_BACKGROUND
-		    && !recv_sys.rpo) {
+		    && !recv_sys.rpo && !ps_replica_mode_enabled()) {
 			srv_undo_sources = true;
 			/* Create the dict stats gathering task */
 			dict_stats_start();

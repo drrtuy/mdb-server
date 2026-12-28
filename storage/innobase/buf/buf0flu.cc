@@ -3174,6 +3174,8 @@ ATTRIBUTE_COLD void buf_flush_sync_batch(lsn_t lsn, bool checkpoint) noexcept
   buf_flush_wait(lsn, checkpoint);
   log_sys.latch.wr_unlock();
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+  if (ps_aurora_mode_enabled())
+    (void)ps_flush_redo_up_to(lsn, true);
   tpool::tpool_wait_end();
   thd_wait_end(nullptr);
 }
