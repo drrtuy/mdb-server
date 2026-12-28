@@ -1295,6 +1295,9 @@ static void log_write_buf(lsn_t max_length,
   ut_ad(length);
   ut_ad(max_length == log_sys.file_size - offset);
 
+  if (ps_aurora_mode_enabled() && !srv_is_being_started)
+    return;
+
   if (UNIV_UNLIKELY(length > max_length))
   {
     ut_ad(!log_sys.archive);
@@ -1900,6 +1903,11 @@ lsn_t log_t::write_buf() noexcept
       resize_write_buf(re_write_buf, length);
   written:
     write_lsn= lsn;
+    if (ps_aurora_mode_enabled())
+    {
+      flushed_to_disk_lsn.store(lsn, std::memory_order_release);
+      log_flush_notify(lsn);
+    }
 
     if (UNIV_UNLIKELY(srv_shutdown_state > SRV_SHUTDOWN_INITIATED))
     {
@@ -2329,6 +2337,9 @@ wait_suspend_loop:
 	}
 
 	const lsn_t lsn{log_get_lsn()};
+	if (ps_aurora_mode_enabled()) {
+		(void)ps_flush_redo_up_to(lsn, true);
+	}
 	if (srv_fast_shutdown == 2 || !srv_was_started) {
 		return lsn;
 	}

@@ -36,7 +36,12 @@ dberr_t ps_put_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
 void ps_stage_redo_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
                         const void *buf, size_t len) noexcept;
 
+void ps_mark_page_dirty(uint32_t space_id, uint32_t page_no, uint64_t lsn,
+                        const void *live_frame = nullptr) noexcept;
+
 dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view = false) noexcept;
+
+void ps_notify_commit(uint64_t commit_lsn) noexcept;
 
 bool ps_has_shadow_page(uint32_t space_id, uint32_t page_no) noexcept;
 

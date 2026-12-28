@@ -57,6 +57,7 @@ Created 9/20/1997 Heikki Tuuri
 #include "srv0start.h"
 #include "fil0pagecompress.h"
 #include "innodb_binlog.h"
+#include "ps0client.h"
 #include "log.h"
 
 /** The recovery system */
@@ -2039,6 +2040,11 @@ dberr_t recv_sys_t::find_checkpoint()
     }
 
     ut_ad(!log_sys.archive);
+    if (ps_is_enabled() && srv_operation == SRV_OPERATION_NORMAL)
+    {
+      int rc= ftruncate(file, 0);
+      (void)rc;
+    }
     size= os_file_get_size(file);
     if (!size)
     {

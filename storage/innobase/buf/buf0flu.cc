@@ -874,7 +874,9 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
       ROW_FORMAT=COMPRESSED pages. */
       ut_ad(!write_frame);
       page= buf_page_encrypt(space, this, page, &slot, &size);
-      buf_flush_init_for_writing(block, page, nullptr, true);
+      if (!ps_aurora_mode_enabled() || id().page_no() == 0 ||
+          space->is_temporary())
+        buf_flush_init_for_writing(block, page, nullptr, true);
     }
     else
     {
@@ -901,8 +903,8 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
 
   if ((s & LRU_MASK) == REINIT || !space->use_doublewrite() || ps_is_enabled())
   {
-    if (!space->is_temporary() && !space->is_being_imported() &&
-        lsn > log_sys.get_flushed_lsn())
+    if (!ps_aurora_mode_enabled() && !space->is_temporary() &&
+        !space->is_being_imported() && lsn > log_sys.get_flushed_lsn())
       log_write_up_to(lsn, true);
     ut_ad(space->is_temporary() || !space->full_crc32() ||
           !buf_page_is_corrupted(true, write_frame, space->flags));

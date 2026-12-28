@@ -1535,12 +1535,14 @@ static void trx_flush_log_if_needed(lsn_t lsn, trx_t *trx)
   ut_ad(srv_flush_log_at_trx_commit);
   ut_ad(trx->state != TRX_STATE_PREPARED);
 
-  if (log_sys.get_flushed_lsn(std::memory_order_relaxed) >= lsn)
+  if (ps_aurora_mode_enabled() ||
+      log_sys.get_flushed_lsn(std::memory_order_relaxed) >= lsn)
     return;
 
   ut_ad(!trx->read_only);
 
-  const bool flush= srv_flush_log_at_trx_commit & 1;
+  const bool flush= !ps_aurora_mode_enabled() &&
+                    (srv_flush_log_at_trx_commit & 1);
   if (!log_sys.is_mmap())
   {
     completion_callback cb;
@@ -1740,7 +1742,7 @@ TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(mtr_t *mtr)
   if (commit_lsn)
   {
     if (ps_aurora_mode_enabled())
-      (void)ps_flush_redo_up_to(commit_lsn, true);
+      ps_notify_commit(commit_lsn);
     /* Depending on the my.cnf options, we may now write the log
     buffer to the log files, making the transaction durable if the OS
     does not crash. We may also flush the log files to disk, making

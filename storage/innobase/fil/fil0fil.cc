@@ -2924,9 +2924,9 @@ io_error:
 				page_lsn = std::max<uint64_t>(
 					page_lsn, log_sys.get_flushed_lsn());
 			}
-			if (ps_aurora_mode_enabled() && logical_page_no > 0 &&
-			    ps_has_shadow_page(id, logical_page_no)) {
-				/* Virtual Clean Release: page is already tracked in Aurora redo staging/shadow */
+			if (ps_aurora_mode_enabled() && logical_page_no > 0) {
+				ps_stage_redo_page(id, logical_page_no,
+						   page_lsn, buf, len);
 				err = DB_SUCCESS;
 			} else {
 				err = ps_put_page(id, logical_page_no, page_lsn,
