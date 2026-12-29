@@ -1102,6 +1102,7 @@ dberr_t dict_index_t::clear(que_thr_t *thr)
 #endif
                          );
     btr_search_drop_page_hash_index(root_block, nullptr);
+    search_info.n_free_leaf_pages= 0;
 #ifdef BTR_CUR_HASH_ADAPT
     ut_ad(!any_ahi_pages());
 #endif
@@ -2420,7 +2421,7 @@ static_assert(FIL_PAGE_OFFSET % 4 == 0, "alignment");
 static_assert(FIL_PAGE_PREV % 4 == 0, "alignment");
 static_assert(FIL_PAGE_NEXT % 4 == 0, "alignment");
 
-MY_ATTRIBUTE((nonnull,warn_unused_result))
+MY_ATTRIBUTE((nonnull(2,3,4,5,7),warn_unused_result))
 /**************************************************************//**
 Attaches the halves of an index page on the appropriate level in an
 index tree. */
@@ -2436,7 +2437,8 @@ btr_attach_half_pages(
 					half page */
 	buf_block_t*	new_block,	/*!< in/out: the new half page */
 	ulint		direction,	/*!< in: FSP_UP or FSP_DOWN */
-	mtr_t*		mtr)		/*!< in: mtr */
+	mtr_t*		mtr,		/*!< in: mtr */
+	buf_block_t*	parent_block = nullptr)
 {
 	dtuple_t*	node_ptr_upper;
 	mem_heap_t*	heap;
@@ -2530,8 +2532,40 @@ btr_attach_half_pages(
 	/* Insert it next to the pointer to the lower half. Note that this
 	may generate recursion leading to a split on the higher level. */
 
-	dberr_t err = btr_insert_on_non_leaf_level(
-		flags, index, level + 1, node_ptr_upper, mtr);
+	dberr_t err;
+	if (parent_block) {
+		ut_ad(direction == FSP_UP);
+		ut_ad(mtr->memo_contains_flagged(parent_block,
+						 MTR_MEMO_PAGE_X_FIX));
+		btr_cur_t	parent_cur;
+		parent_cur.page_cur.index = index;
+		parent_cur.page_cur.block = parent_block;
+		if (page_cur_search_with_match(node_ptr_upper, PAGE_CUR_LE,
+					       &parent_cur.up_match,
+					       &parent_cur.low_match,
+					       &parent_cur.page_cur,
+					       nullptr)) {
+			mem_heap_free(heap);
+			return DB_CORRUPTION;
+		}
+		big_rec_t*	dummy_big_rec;
+		rec_t*		rec;
+		mem_heap_t*	oheap = nullptr;
+		rec_offs	offsets_[REC_OFFS_NORMAL_SIZE];
+		rec_offs*	offsets = offsets_;
+		rec_offs_init(offsets_);
+		err = btr_cur_optimistic_insert(
+			flags | BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG
+			| BTR_NO_UNDO_LOG_FLAG,
+			&parent_cur, &offsets, &oheap, node_ptr_upper, &rec,
+			&dummy_big_rec, 0, nullptr, mtr);
+		if (UNIV_LIKELY_NULL(oheap)) {
+			mem_heap_free(oheap);
+		}
+	} else {
+		err = btr_insert_on_non_leaf_level(
+			flags, index, level + 1, node_ptr_upper, mtr);
+	}
 
 	/* Free the memory heap */
 	mem_heap_free(heap);
@@ -2866,11 +2900,13 @@ func_start:
 
 	ut_ad(mtr->memo_contains_flagged(&cursor->index()->lock,
 					 MTR_MEMO_X_LOCK
-					 | MTR_MEMO_SX_LOCK));
+					 | MTR_MEMO_SX_LOCK
+					 | (cursor->m_parent_block
+					    ? MTR_MEMO_S_LOCK : 0)));
 	ut_ad(!dict_index_is_online_ddl(cursor->index())
 	      || (flags & BTR_CREATE_FLAG)
 	      || dict_index_is_clust(cursor->index()));
-	ut_ad(cursor->index()->lock.have_u_or_x());
+	ut_ad(cursor->m_parent_block || cursor->index()->lock.have_u_or_x());
 
 	block = btr_cur_get_block(cursor);
 	page = buf_block_get_frame(block);
@@ -2880,9 +2916,12 @@ func_start:
 	ut_ad(!page_is_empty(page));
 
 	/* try to insert to the next page if possible before split */
-	if (rec_t* rec = btr_insert_into_right_sibling(
-		    flags, cursor, offsets, *heap, tuple, n_ext, mtr)) {
-		return(rec);
+	if (!cursor->m_parent_block) {
+		if (rec_t* rec = btr_insert_into_right_sibling(
+			    flags, cursor, offsets, *heap, tuple, n_ext,
+			    mtr)) {
+			return(rec);
+		}
 	}
 
 	/* 1. Decide the split record; split_rec == NULL means that the
@@ -2900,7 +2939,12 @@ func_start:
 				cursor, tuple, offsets, n_uniq, heap);
 		}
 	} else if (btr_page_get_split_rec_to_right(cursor, &split_rec)) {
-	} else if ((split_rec = btr_page_get_split_rec_to_left(cursor))) {
+		if (!page_is_leaf(page) && page_get_n_recs(page) > 4) {
+			split_rec = page_rec_get_nth(
+				page, page_get_n_recs(page) * 3 / 8);
+		}
+	} else if (!cursor->m_parent_block && page_is_leaf(page)
+		   && (split_rec = btr_page_get_split_rec_to_left(cursor))) {
 		direction = FSP_DOWN;
 		hint_page_no -= 2;
 	} else {
@@ -2929,8 +2973,36 @@ func_start:
 got_split_rec:
 	/* 2. Allocate a new page to the index */
 	const uint16_t page_level = btr_page_get_level(page);
-	new_block = btr_page_alloc(cursor->index(), hint_page_no, direction,
-				   page_level, mtr, mtr, err);
+	if (cursor->m_parent_block) {
+		if (buf_block_t *free_block = cursor->m_new_block) {
+			cursor->m_new_block = nullptr;
+			const uint32_t new_page_no = cursor->m_parent_page_no;
+			fil_space_t *space = cursor->index()->table->space;
+			new_block = buf_page_create(
+				space, new_page_no, 0, mtr, free_block, false);
+			if (UNIV_LIKELY(new_block == free_block)) {
+				mach_write_to_4(new_block->page.frame
+						+ FIL_PAGE_OFFSET,
+						new_page_no);
+				mach_write_to_4(new_block->page.frame
+						+ FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
+						space->id);
+				mtr->init(new_block);
+			} else {
+				buf_pool.free_block(free_block);
+				fsp_init_file_page(space, new_block, mtr);
+			}
+			*err = DB_SUCCESS;
+		} else {
+			new_block = fseg_alloc_leaf_page_cached(
+				cursor->index(), cursor->m_seg_leaf,
+				hint_page_no, direction, mtr, err);
+		}
+	} else {
+		new_block = btr_page_alloc(cursor->index(), hint_page_no,
+					   direction, page_level, mtr, mtr,
+					   err);
+	}
 
 	if (!new_block) {
 		return nullptr;
@@ -2999,7 +3071,8 @@ insert_empty:
 
 	/* FIXME: write FIL_PAGE_PREV,FIL_PAGE_NEXT in new_block earlier! */
 	*err = btr_attach_half_pages(flags, cursor->index(), block,
-				     first_rec, new_block, direction, mtr);
+				     first_rec, new_block, direction, mtr,
+				     cursor->m_parent_block);
 
 	if (UNIV_UNLIKELY(*err != DB_SUCCESS)) {
 		return nullptr;

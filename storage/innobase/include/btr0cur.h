@@ -729,7 +729,20 @@ struct btr_cur_t {
 #endif
 	/* @} */
 	rtr_info_t*	rtr_info;	/*!< rtree search info */
-  btr_cur_t() { memset((void*) this, 0, sizeof *this); }
+	buf_block_t*	m_parent_block;	/*!< latched level-1 parent block for
+					bounded leaf split, or nullptr */
+	buf_block_t*	m_new_block;	/*!< pre-allocated leaf block for
+					bounded leaf split, or nullptr */
+	uint64_t	m_parent_modify_clock;
+					/*!< modify_clock of level-1 parent
+					during BTR_MODIFY_LEAF */
+	uint32_t	m_parent_page_no;
+					/*!< level-1 parent page number during
+					BTR_MODIFY_LEAF, or FIL_NULL */
+	byte		m_seg_leaf[10];	/*!< copy of PAGE_BTR_SEG_LEAF */
+	bool		m_undo_logged;	/*!< whether btr_cur_ins_lock_and_undo
+					already ran before bounded split retry */
+  btr_cur_t() { memset((void*) this, 0, sizeof *this); m_parent_page_no= FIL_NULL; }
 
   dict_index_t *index() const { return page_cur.index; }
   buf_block_t *block() const { return page_cur.block; }
