@@ -386,8 +386,26 @@ fseg_alloc_free_page_general(
 	mtr_t*		mtr,	/*!< in/out: mini-transaction */
 	mtr_t*		init_mtr,/*!< in/out: mtr or another mini-transaction
 				in which the page should be initialized. */
-	dberr_t*	err)	/*!< out: error code */
+	dberr_t*	err,	/*!< out: error code */
+	uint32_t	space_id = FIL_NULL)
 	MY_ATTRIBUTE((warn_unused_result, nonnull));
+
+buf_block_t *fseg_alloc_leaf_page_cached(dict_index_t *index,
+                                         fseg_header_t *seg_header,
+                                         uint32_t hint,
+                                         byte direction,
+                                         mtr_t *init_mtr,
+                                         dberr_t *err)
+	MY_ATTRIBUTE((warn_unused_result, nonnull));
+
+uint32_t fseg_reserve_leaf_page_no(dict_index_t *index,
+                                   fseg_header_t *seg_header,
+                                   mtr_t *init_mtr,
+                                   dberr_t *err)
+	MY_ATTRIBUTE((warn_unused_result, nonnull));
+
+void fseg_unreserve_leaf_page_no(dict_index_t *index, uint32_t page_no)
+	noexcept MY_ATTRIBUTE((nonnull));
 
 /** Reserves free pages from a tablespace. All mini-transactions which may
 use several pages from the tablespace should call this function beforehand

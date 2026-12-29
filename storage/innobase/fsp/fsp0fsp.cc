@@ -2350,7 +2350,8 @@ fseg_alloc_free_page_general(
 	mtr_t*		mtr,	/*!< in/out: mini-transaction */
 	mtr_t*		init_mtr,/*!< in/out: mtr or another mini-transaction
 				in which the page should be initialized. */
-	dberr_t*	err)	/*!< out: error code */
+	dberr_t*	err,	/*!< out: error code */
+	uint32_t	space_id)
 {
 	fseg_inode_t*	inode;
 	fil_space_t*	space;
@@ -2358,7 +2359,9 @@ fseg_alloc_free_page_general(
 	buf_block_t*	block;
 	uint32_t	n_reserved;
 
-	const uint32_t space_id = page_get_space_id(page_align(seg_header));
+	if (space_id == FIL_NULL) {
+		space_id = page_get_space_id(page_align(seg_header));
+	}
 	space = mtr->x_lock_space(space_id);
 	inode = fseg_inode_try_get(seg_header, space_id, space->zip_size(),
 				   mtr, &iblock, err);
@@ -2393,6 +2396,191 @@ fseg_alloc_free_page_general(
 	}
 
 	return(block);
+}
+
+void fseg_unreserve_leaf_page_no(dict_index_t *index, uint32_t page_no) noexcept
+{
+  auto &info= index->search_info;
+  while (info.alloc_lock.exchange(1, std::memory_order_acquire))
+    MY_RELAX_CPU();
+  if (info.n_free_leaf_pages < 512)
+    info.free_leaf_pages[info.n_free_leaf_pages++]= page_no;
+  info.alloc_lock.store(0, std::memory_order_release);
+}
+
+uint32_t fseg_reserve_leaf_page_no(dict_index_t *index,
+                                   fseg_header_t *seg_header,
+                                   mtr_t *init_mtr,
+                                   dberr_t *err)
+{
+  fil_space_t *space= index->table->space;
+  auto &info= index->search_info;
+
+retry_pop:
+  while (info.alloc_lock.exchange(1, std::memory_order_acquire))
+    MY_RELAX_CPU();
+  if (info.n_free_leaf_pages > 128 ||
+      (info.n_free_leaf_pages > 0 &&
+       info.refilling.load(std::memory_order_relaxed)))
+  {
+    const uint32_t page_no= info.free_leaf_pages[--info.n_free_leaf_pages];
+    info.alloc_lock.store(0, std::memory_order_release);
+    *err= DB_SUCCESS;
+    return page_no;
+  }
+  if (info.refilling.load(std::memory_order_relaxed))
+  {
+    info.alloc_lock.store(0, std::memory_order_release);
+    while (info.refilling.load(std::memory_order_acquire))
+      MY_RELAX_CPU();
+    goto retry_pop;
+  }
+  info.refilling.store(1, std::memory_order_relaxed);
+  info.alloc_lock.store(0, std::memory_order_release);
+
+  mtr_t alloc_mtr{init_mtr->trx};
+  alloc_mtr.start();
+  index->set_modified(alloc_mtr);
+  space= alloc_mtr.x_lock_space(index->table->space_id);
+
+  uint32_t n_reserved= 0;
+  *err= fsp_reserve_free_extents(&n_reserved, space, 5, FSP_NORMAL,
+                                 &alloc_mtr);
+  if (UNIV_UNLIKELY(*err != DB_SUCCESS))
+  {
+    alloc_mtr.commit();
+    info.refilling.store(0, std::memory_order_release);
+    return FIL_NULL;
+  }
+
+  buf_block_t *iblock;
+  fseg_inode_t *inode=
+    fseg_inode_try_get(seg_header, space->id, space->zip_size(),
+                       &alloc_mtr, &iblock, err);
+  uint32_t used= 0;
+  if (inode)
+    fseg_n_reserved_pages_low(inode, &used);
+
+  uint32_t batch[256];
+  uint32_t n_alloc= 0;
+  if (inode && used >= FSP_EXTENT_SIZE)
+  {
+    buf_block_t *header= fsp_get_header(space, &alloc_mtr, err);
+    if (header)
+    {
+      while (n_alloc < 256)
+      {
+        if (!flst_get_len(inode + FSEG_NOT_FULL) &&
+            !flst_get_len(inode + FSEG_FREE))
+        {
+          buf_block_t *xdes_ext;
+          if (!fseg_alloc_free_extent(inode, iblock, &xdes_ext, space,
+                                      &alloc_mtr, err))
+            break;
+        }
+        const fil_addr_t first= flst_get_len(inode + FSEG_NOT_FULL)
+          ? flst_get_first(inode + FSEG_NOT_FULL)
+          : flst_get_first(inode + FSEG_FREE);
+        if (first.page >= space->free_limit)
+          break;
+        buf_block_t *xdes= nullptr;
+        xdes_t *descr= xdes_lst_get_descriptor(*space, first, &alloc_mtr,
+                                               &xdes, err);
+        if (!descr)
+          break;
+        const uint32_t base_page= xdes_get_offset(descr);
+        if (!flst_get_len(inode + FSEG_NOT_FULL) &&
+            n_alloc + FSP_EXTENT_SIZE <= 256 &&
+            space->size >= base_page + FSP_EXTENT_SIZE &&
+            !xdes_get_n_used(descr))
+        {
+          const uint16_t xoffset=
+            uint16_t(descr - xdes->page.frame + XDES_FLST_NODE);
+          const uint16_t ioffset= uint16_t(inode - iblock->page.frame);
+          const uint32_t limit= space->free_limit;
+          *err= flst_remove(iblock, uint16_t(FSEG_FREE + ioffset),
+                            xdes, xoffset, limit, &alloc_mtr);
+          if (UNIV_UNLIKELY(*err != DB_SUCCESS))
+            goto done_batch;
+          *err= flst_add_last(iblock, uint16_t(FSEG_FULL + ioffset),
+                              xdes, xoffset, limit, &alloc_mtr);
+          if (UNIV_UNLIKELY(*err != DB_SUCCESS))
+            goto done_batch;
+          alloc_mtr.memset(xdes,
+                           uint16_t(descr - xdes->page.frame + XDES_BITMAP),
+                           XDES_SIZE - XDES_BITMAP, 0xaa);
+          for (uint32_t p= 0; p < FSP_EXTENT_SIZE; ++p)
+            batch[n_alloc++]= base_page + p;
+          continue;
+        }
+        while (n_alloc < 256)
+        {
+          uint32_t rel= xdes_find_free(descr);
+          if (rel == FIL_NULL)
+            break;
+          uint32_t ret_page= base_page + rel;
+          if (space->size <= ret_page)
+            goto done_batch;
+          *err= fseg_mark_page_used(space, inode, iblock, ret_page,
+                                    descr, xdes, &alloc_mtr);
+          if (UNIV_UNLIKELY(*err != DB_SUCCESS))
+            goto done_batch;
+          batch[n_alloc++]= ret_page;
+          if (xdes_is_full(descr))
+            break;
+        }
+      }
+    }
+  }
+done_batch:
+  space->release_free_extents(n_reserved);
+  alloc_mtr.commit();
+  if (!n_alloc)
+  {
+    info.refilling.store(0, std::memory_order_release);
+    return FIL_NULL;
+  }
+
+  space->free_pages_remove(batch, n_alloc);
+
+  while (info.alloc_lock.exchange(1, std::memory_order_acquire))
+    MY_RELAX_CPU();
+  for (uint32_t i= 1; i < n_alloc && info.n_free_leaf_pages < 512; ++i)
+    info.free_leaf_pages[info.n_free_leaf_pages++]= batch[i];
+  info.refilling.store(0, std::memory_order_release);
+  info.alloc_lock.store(0, std::memory_order_release);
+
+  *err= DB_SUCCESS;
+  return batch[0];
+}
+
+buf_block_t *fseg_alloc_leaf_page_cached(dict_index_t *index,
+                                         fseg_header_t *seg_header,
+                                         uint32_t hint,
+                                         byte direction,
+                                         mtr_t *init_mtr,
+                                         dberr_t *err)
+{
+  fil_space_t *space= index->table->space;
+  const uint32_t page_no=
+    fseg_reserve_leaf_page_no(index, seg_header, init_mtr, err);
+  if (UNIV_UNLIKELY(page_no == FIL_NULL))
+  {
+    if (*err != DB_SUCCESS)
+      return nullptr;
+    mtr_t alloc_mtr{init_mtr->trx};
+    alloc_mtr.start();
+    index->set_modified(alloc_mtr);
+    buf_block_t *res= fseg_alloc_free_page_general(
+      seg_header, hint, direction, false, &alloc_mtr, init_mtr, err,
+      space->id);
+    alloc_mtr.commit();
+    return res;
+  }
+  buf_block_t *block=
+    buf_page_create(space, page_no, 0, init_mtr, nullptr, false);
+  fsp_init_file_page(space, block, init_mtr);
+  return block;
 }
 
 MY_ATTRIBUTE((nonnull, warn_unused_result))

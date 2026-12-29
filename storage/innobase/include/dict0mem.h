@@ -1063,6 +1063,10 @@ struct dict_index_t {
     ahi &operator=(const ahi&) { new(this) ahi(); return *this; }
     /** the root page when it was last time fetched, or nullptr */
     buf_block_t *root_guess= nullptr;
+    Atomic_relaxed<uint32_t> alloc_lock{0};
+    Atomic_relaxed<uint32_t> refilling{0};
+    uint32_t n_free_leaf_pages= 0;
+    uint32_t free_leaf_pages[512];
 # ifdef BTR_CUR_HASH_ADAPT
   private:
     /** After change in n_fields or n_bytes, this many rounds are
