@@ -1751,7 +1751,7 @@ TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(mtr_t *mtr)
       trx_flush_log_if_needed(commit_lsn, this);
       commit_lsn= 0;
     }
-    else if (ps_aurora_mode_enabled())
+    else if (!flush_log_later && ps_aurora_mode_enabled())
     {
       ps_commit_and_schedule_ack(commit_lsn, nullptr);
     }

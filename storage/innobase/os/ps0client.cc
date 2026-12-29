@@ -5,6 +5,7 @@
 #include "fsp0fsp.h"
 #include "mach0data.h"
 #include "trx0sys.h"
+#include "ut0ut.h"
 #include <my_sys.h>
 
 #include <errno.h>
@@ -34,7 +35,7 @@ extern "C" void thd_decrement_pending_ops(void *);
 namespace {
 
 constexpr size_t kNumStageShards = 64;
-constexpr size_t kMaxShadowPerShard = 64;
+constexpr size_t kMaxShadowBytesPerShard = 8 * 1024 * 1024;
 
 inline uint64_t make_page_key(uint32_t space_id, uint32_t page_no) noexcept {
   return (static_cast<uint64_t>(space_id) << 32) | page_no;
@@ -44,10 +45,6 @@ inline size_t page_shard_idx(uint64_t key) noexcept {
   uint64_t h = key ^ (key >> 32);
   h ^= (h >> 16);
   return static_cast<size_t>(h & (kNumStageShards - 1));
-}
-
-inline size_t page_fast_slot_idx(uint64_t key) noexcept {
-  return static_cast<size_t>((key ^ (key >> 17) ^ (key >> 32)) & 63);
 }
 
 struct ThreadSocket {
@@ -69,14 +66,12 @@ thread_local ThreadSocket tls_sock;
 
 struct StagedFrame {
   uint64_t lsn = 0;
-  const uint8_t *live_ptr = nullptr;
+  buf_block_t *block = nullptr;
   std::vector<uint8_t> frame;
 };
 
 struct alignas(64) StageShard {
   std::mutex mutex;
-  std::atomic<uint64_t> epoch{0x9e3779b97f4a7c15ULL};
-  std::atomic<uint64_t> fast_seen[64]{};
   std::unordered_map<uint64_t, StagedFrame> frames;
   std::unordered_map<uint64_t, std::vector<uint8_t>> shadow;
 };
@@ -368,21 +363,12 @@ bool ps_has_shadow_page(uint32_t space_id, uint32_t page_no) noexcept {
 }
 
 void ps_mark_page_dirty(uint32_t space_id, uint32_t page_no, uint64_t lsn,
-                        const void *live_frame) noexcept {
+                        buf_block_t *block) noexcept {
   if (!ps_is_enabled() || srv_pageserver_replica) {
     return;
   }
   const uint64_t key = make_page_key(space_id, page_no);
   StageShard &shard = g_shards[page_shard_idx(key)];
-  const size_t fast_idx = page_fast_slot_idx(key);
-  if (live_frame) {
-    const uint64_t cur_epoch = shard.epoch.load(std::memory_order_relaxed);
-    const uint64_t expected_tag = (key ^ cur_epoch) | 1ULL;
-    if (shard.fast_seen[fast_idx].load(std::memory_order_relaxed) ==
-        expected_tag) {
-      return;
-    }
-  }
   const uint64_t eff_lsn = lsn ? lsn : 8204;
   bool is_new = false;
   {
@@ -390,22 +376,20 @@ void ps_mark_page_dirty(uint32_t space_id, uint32_t page_no, uint64_t lsn,
     auto &slot = shard.frames[key];
     if (slot.lsn == 0) {
       is_new = true;
+      g_total_staged_count.fetch_add(1, std::memory_order_relaxed);
     }
     if (eff_lsn > slot.lsn) {
       slot.lsn = eff_lsn;
     }
-    if (live_frame) {
-      slot.live_ptr = static_cast<const uint8_t *>(live_frame);
-      slot.frame.clear();
-      const uint64_t tag =
-          (key ^ shard.epoch.load(std::memory_order_relaxed)) | 1ULL;
-      shard.fast_seen[fast_idx].store(tag, std::memory_order_relaxed);
+    if (!slot.block) {
+      block->fix();
+      slot.block = block;
     }
+    slot.frame.clear();
   }
   if (is_new) {
     ensure_bg_flusher_started();
-    size_t total =
-        g_total_staged_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    size_t total = g_total_staged_count.load(std::memory_order_relaxed);
     if (total >= srv_pageserver_staged_pages) {
       g_shipper_cv.notify_one();
     }
@@ -428,17 +412,19 @@ void ps_stage_redo_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
 
   const uint64_t key = make_page_key(space_id, page_no);
   StageShard &shard = g_shards[page_shard_idx(key)];
-  const size_t fast_idx = page_fast_slot_idx(key);
   bool is_new = false;
   {
     std::lock_guard<std::mutex> g(shard.mutex);
     auto &slot = shard.frames[key];
     if (slot.lsn == 0) {
       is_new = true;
+      g_total_staged_count.fetch_add(1, std::memory_order_relaxed);
     }
     slot.lsn = std::max(slot.lsn, eff_lsn);
-    slot.live_ptr = nullptr;
-    shard.fast_seen[fast_idx].store(0, std::memory_order_relaxed);
+    if (slot.block) {
+      slot.block->unfix();
+      slot.block = nullptr;
+    }
     if (slot.frame.size() != len) {
       slot.frame.resize(len);
     }
@@ -452,8 +438,7 @@ void ps_stage_redo_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
   }
 
   if (is_new) {
-    size_t total =
-        g_total_staged_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    size_t total = g_total_staged_count.load(std::memory_order_relaxed);
     if (total >= srv_pageserver_staged_pages) {
       g_shipper_cv.notify_one();
     }
@@ -519,10 +504,6 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
     {
       std::lock_guard<std::mutex> sg(shard.mutex);
       if (shard.frames.empty()) continue;
-      shard.epoch.fetch_add(0x9e3779b97f4a7c15ULL, std::memory_order_relaxed);
-      for (size_t i = 0; i < 64; ++i) {
-        shard.fast_seen[i].store(0, std::memory_order_relaxed);
-      }
       g_total_staged_count.fetch_sub(shard.frames.size(),
                                      std::memory_order_relaxed);
       local_frames.swap(shard.frames);
@@ -534,9 +515,12 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
       const uint32_t page_no = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
       uint64_t rec_lsn = kv.second.lsn;
       std::vector<uint8_t> &stamped = kv.second.frame;
-      if (stamped.empty() && kv.second.live_ptr != nullptr) {
+      if (kv.second.block) {
+        buf_block_t *block = kv.second.block;
         stamped.resize(srv_page_size);
-        memcpy(stamped.data(), kv.second.live_ptr, srv_page_size);
+        block->page.lock.u_lock();
+        memcpy(stamped.data(), block->page.frame, srv_page_size);
+        block->page.lock.u_unlock();
       }
       if (stamped.empty()) continue;
       const size_t len = stamped.size();
@@ -564,7 +548,7 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
             mach_write_to_4(init_base.data() + 34, space_id);
           }
           encode_phys_diff_ops(init_base.data(), stamped.data(), len, ops);
-          while (shard.shadow.size() >= kMaxShadowPerShard) {
+          while (shard.shadow.size() >= kMaxShadowBytesPerShard / len) {
             shard.shadow.erase(shard.shadow.begin());
           }
           shard.shadow[key] = std::move(stamped);
@@ -572,6 +556,10 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
           encode_phys_diff_ops(it->second.data(), stamped.data(), len, ops);
           it->second = std::move(stamped);
         }
+      }
+      if (kv.second.block) {
+        kv.second.block->unfix();
+        kv.second.block = nullptr;
       }
       if (!ops.empty()) {
         if (rec_lsn > eff_cpl) {
@@ -602,7 +590,8 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
 
   for (int attempt = 0; attempt < 2; ++attempt) {
     int fd = ps_ensure_redo_connected();
-    if (fd < 0) return DB_IO_ERROR;
+    if (fd < 0)
+      ib::fatal() << "Cannot connect to Pageserver while flushing redo";
 
     PsRequestHeader req{};
     req.magic = PS_MAGIC;
@@ -648,8 +637,9 @@ dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view) noexcept {
       g_completed_ticket.store(batch_ticket, std::memory_order_relaxed);
       return DB_SUCCESS;
     }
-    return DB_IO_ERROR;
+    ib::fatal() << "Pageserver rejected redo batch";
   }
+  ib::fatal() << "Pageserver redo acknowledgement failed";
   return DB_IO_ERROR;
 }
 
@@ -796,7 +786,7 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
   const uint64_t key = make_page_key(space_id, page_no);
   StageShard &shard = g_shards[page_shard_idx(key)];
   if (ps_aurora_mode_enabled() && eff_req_lsn == ~0ULL) {
-    std::lock_guard<std::mutex> g(shard.mutex);
+    std::unique_lock<std::mutex> g(shard.mutex);
     auto it = shard.frames.find(key);
     if (it != shard.frames.end()) {
       if (it->second.frame.size() == len) {
@@ -805,8 +795,14 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
         *found = true;
         return DB_SUCCESS;
       }
-      if (it->second.live_ptr != nullptr && len == srv_page_size) {
-        memcpy(buf, it->second.live_ptr, len);
+      if (it->second.block && len == srv_page_size) {
+        buf_block_t *block = it->second.block;
+        block->fix();
+        g.unlock();
+        block->page.lock.u_lock();
+        memcpy(buf, block->page.frame, len);
+        block->page.lock.u_unlock();
+        block->unfix();
         stamp_full_crc32_page(static_cast<uint8_t *>(buf), len);
         *found = true;
         return DB_SUCCESS;
@@ -876,7 +872,7 @@ dberr_t ps_get_page(uint32_t space_id, uint32_t page_no, uint64_t req_lsn,
     if (ps_aurora_mode_enabled() && len == 16384 && eff_req_lsn == ~0ULL) {
       std::lock_guard<std::mutex> g(shard.mutex);
       if (shard.shadow.find(key) == shard.shadow.end()) {
-        while (shard.shadow.size() >= kMaxShadowPerShard) {
+        while (shard.shadow.size() >= kMaxShadowBytesPerShard / len) {
           shard.shadow.erase(shard.shadow.begin());
         }
         shard.shadow.emplace(
@@ -942,6 +938,8 @@ dberr_t ps_send_space_meta(uint32_t space_id, uint32_t size_in_pages,
       }
       for (auto it = shard.frames.begin(); it != shard.frames.end(); ) {
         if (static_cast<uint32_t>(it->first >> 32) == space_id) {
+          if (it->second.block)
+            it->second.block->unfix();
           it = shard.frames.erase(it);
           g_total_staged_count.fetch_sub(1, std::memory_order_relaxed);
         } else {

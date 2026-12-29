@@ -12,6 +12,8 @@ extern my_bool srv_pageserver_aurora;
 extern my_bool srv_pageserver_replica;
 extern ulong srv_pageserver_staged_pages;
 
+struct buf_block_t;
+
 inline bool ps_is_enabled() noexcept
 {
   return srv_pageserver_socket != nullptr && srv_pageserver_socket[0] != '\0';
@@ -37,7 +39,7 @@ void ps_stage_redo_page(uint32_t space_id, uint32_t page_no, uint64_t lsn,
                         const void *buf, size_t len) noexcept;
 
 void ps_mark_page_dirty(uint32_t space_id, uint32_t page_no, uint64_t lsn,
-                        const void *live_frame = nullptr) noexcept;
+                        buf_block_t *block) noexcept;
 
 dberr_t ps_flush_redo_up_to(uint64_t cpl_lsn, bool force_view = false) noexcept;
 

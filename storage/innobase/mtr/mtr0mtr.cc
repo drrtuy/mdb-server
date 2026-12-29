@@ -493,7 +493,7 @@ void mtr_t::commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept
           buf_block_t *b= static_cast<buf_block_t*>(rit->object);
           if (b->page.id().space() < SRV_TMP_SPACE_ID)
             ps_mark_page_dirty(b->page.id().space(), b->page.id().page_no(),
-                               mtr->m_commit_lsn, b->page.frame);
+                               mtr->m_commit_lsn, b);
         }
       }
     }
@@ -541,7 +541,8 @@ void mtr_t::commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept
                               FIL_PAGE_LSN + bpage->frame, 8);
           if (ps_aurora_mode_enabled() && bpage->id().space() < SRV_TMP_SPACE_ID)
             ps_mark_page_dirty(bpage->id().space(), bpage->id().page_no(),
-                               mtr->m_commit_lsn, bpage->frame);
+                               mtr->m_commit_lsn,
+                               static_cast<buf_block_t*>(slot.object));
           modified++;
         }
         switch (auto latch= slot.type & ~MTR_MEMO_MODIFY) {
