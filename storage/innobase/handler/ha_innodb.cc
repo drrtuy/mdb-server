@@ -17200,9 +17200,6 @@ ha_innobase::external_lock(
 			if (!not_started) {
 				innobase_commit(thd, TRUE);
 			}
-			if (ps_aurora_mode_enabled()) {
-				(void)ps_flush_redo_up_to(log_sys.get_lsn(), false);
-			}
 		} else if (trx->isolation_level <= TRX_ISO_READ_COMMITTED) {
 			trx->read_view.close();
 		}

@@ -1535,8 +1535,13 @@ static void trx_flush_log_if_needed(lsn_t lsn, trx_t *trx)
   ut_ad(srv_flush_log_at_trx_commit);
   ut_ad(trx->state != TRX_STATE_PREPARED);
 
-  if (ps_aurora_mode_enabled() ||
-      log_sys.get_flushed_lsn(std::memory_order_relaxed) >= lsn)
+  if (ps_aurora_mode_enabled())
+  {
+    ps_commit_and_schedule_ack(lsn, trx->mysql_thd);
+    return;
+  }
+
+  if (log_sys.get_flushed_lsn(std::memory_order_relaxed) >= lsn)
     return;
 
   ut_ad(!trx->read_only);
@@ -1741,33 +1746,14 @@ TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(mtr_t *mtr)
 
   if (commit_lsn)
   {
-    if (ps_aurora_mode_enabled())
-      ps_notify_commit(commit_lsn);
-    /* Depending on the my.cnf options, we may now write the log
-    buffer to the log files, making the transaction durable if the OS
-    does not crash. We may also flush the log files to disk, making
-    the transaction durable also at an OS crash or a power outage.
-
-    The idea in InnoDB's group commit is that a group of transactions
-    gather behind a trx doing a physical disk write to log files, and
-    when that physical write has been completed, one of those
-    transactions does a write which commits the whole group. Note that
-    this group commit will only bring benefit if there are > 2 users
-    in the database. Then at least 2 users can gather behind one doing
-    the physical log write to disk.
-
-    If we are calling trx_t::commit() under prepare_commit_mutex, we
-    will delay possible log write and flush to a separate function
-    trx_commit_complete_for_mysql(), which is only called when the
-    thread has released the mutex. This is to make the group commit
-    algorithm to work. Otherwise, the prepare_commit mutex would
-    serialize all commits and prevent a group of transactions from
-    gathering. */
-
     if (!flush_log_later && srv_flush_log_at_trx_commit)
     {
       trx_flush_log_if_needed(commit_lsn, this);
       commit_lsn= 0;
+    }
+    else if (ps_aurora_mode_enabled())
+    {
+      ps_commit_and_schedule_ack(commit_lsn, nullptr);
     }
   }
 
