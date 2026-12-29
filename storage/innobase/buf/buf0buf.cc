@@ -3374,6 +3374,7 @@ static buf_block_t *buf_page_create_low(page_id_t page_id, ulint zip_size,
                                         mtr_t *mtr, buf_block_t *free_block)
   noexcept
 {
+  buf_block_t *own_free_block= nullptr;
   ut_ad(mtr->is_active());
   ut_ad(page_id.space() != 0 || !zip_size);
 
@@ -3448,6 +3449,8 @@ retry:
       if (UNIV_LIKELY(bpage->frame != nullptr))
       {
         mysql_mutex_unlock(&buf_pool.mutex);
+        if (UNIV_UNLIKELY(own_free_block != nullptr))
+          buf_pool.free_block(own_free_block);
         buf_block_t *block= reinterpret_cast<buf_block_t*>(bpage);
         ut_ad(bpage->frame == block->frame_address());
         mtr->memo_push(block, MTR_MEMO_PAGE_X_FIX);
@@ -3461,6 +3464,19 @@ retry:
           Augment the compressed-only ROW_FORMAT=COMPRESSED page with
           an uncompressed page frame.
         */
+        if (!free_block)
+        {
+          free_block= buf_pool.allocate();
+          if (UNIV_UNLIKELY(!free_block))
+          {
+            bpage->unfix();
+            bpage->lock.x_unlock();
+            mysql_mutex_unlock(&buf_pool.mutex);
+            own_free_block= free_block= buf_LRU_get_free_block(have_no_mutex);
+            goto retry;
+          }
+          free_block->page.zip.clear();
+        }
         page_hash_latch &hash_lock= buf_pool.page_hash.lock_get(chain);
         for (;;)
         {
@@ -3510,6 +3526,8 @@ retry:
     else
     {
       mysql_mutex_unlock(&buf_pool.mutex);
+      if (UNIV_UNLIKELY(own_free_block != nullptr))
+        buf_pool.free_block(own_free_block);
       ut_ad(bpage->frame ==
             reinterpret_cast<buf_block_t*>(bpage)->frame_address());
 #ifdef BTR_CUR_HASH_ADAPT
@@ -3531,6 +3549,28 @@ retry:
 
   DBUG_PRINT("ib_buf", ("create page %u:%u",
                         page_id.space(), page_id.page_no()));
+
+  if (!free_block)
+  {
+    free_block= buf_pool.allocate();
+    if (UNIV_UNLIKELY(!free_block))
+    {
+      mysql_mutex_unlock(&buf_pool.mutex);
+      own_free_block= free_block= buf_LRU_get_free_block(have_no_mutex);
+      goto retry;
+    }
+    const ulint LRU_size= UT_LIST_GET_LEN(buf_pool.LRU);
+    const ulint available= UT_LIST_GET_LEN(buf_pool.free);
+    const size_t scan_depth{buf_pool.LRU_scan_depth / 2};
+    if (UNIV_UNLIKELY(available < scan_depth) && LRU_size > BUF_LRU_MIN_LEN)
+    {
+      mysql_mutex_lock(&buf_pool.flush_list_mutex);
+      if (!buf_pool.page_cleaner_active())
+        buf_pool.page_cleaner_wakeup(true);
+      mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+    }
+    free_block->page.zip.clear();
+  }
 
   bpage= &free_block->page;
 
@@ -3602,9 +3642,11 @@ FILE_PAGE (the other is buf_page_get_gen).
 @return pointer to the block, page bufferfixed */
 buf_block_t*
 buf_page_create(fil_space_t *space, uint32_t offset,
-                ulint zip_size, mtr_t *mtr, buf_block_t *free_block) noexcept
+                ulint zip_size, mtr_t *mtr, buf_block_t *free_block,
+                bool remove_freed) noexcept
 {
-  space->free_page<false>(offset);
+  if (remove_freed)
+    space->free_page<false>(offset);
   return buf_page_create_low({space->id, offset}, zip_size, mtr, free_block);
 }
 

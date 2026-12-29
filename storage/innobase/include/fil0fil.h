@@ -960,6 +960,14 @@ public:
       freed_ranges.remove_value(offset);
   }
 
+  void free_pages_remove(const uint32_t *pages, uint32_t count) noexcept
+  {
+    std::lock_guard<std::mutex> freed_lock(freed_range_mutex);
+    if (!freed_ranges.empty())
+      for (uint32_t i= 0; i < count; ++i)
+        freed_ranges.remove_value(pages[i]);
+  }
+
   /** Add the range of freed pages */
   void add_free_ranges(range_set ranges) noexcept
   {

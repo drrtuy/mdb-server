@@ -218,7 +218,8 @@ of the functions which perform to a block a state transition NOT_USED => LRU
 @return pointer to the block, page bufferfixed */
 buf_block_t*
 buf_page_create(fil_space_t *space, uint32_t offset,
-                ulint zip_size, mtr_t *mtr, buf_block_t *free_block)
+                ulint zip_size, mtr_t *mtr, buf_block_t *free_block,
+                bool remove_freed = true)
   noexcept;
 
 /** Initialize a page in buffer pool while initializing the

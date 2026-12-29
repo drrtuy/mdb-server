@@ -635,13 +635,11 @@ static uint32_t fsp_get_pages_to_extend_ibd(unsigned physical_size,
 	uint32_t extent_size = fsp_get_extent_size_in_pages(physical_size);
 	/* The threshold is set at 32MiB except when the physical page
 	size is small enough that it must be done sooner. */
-	uint32_t threshold = std::min(32 * extent_size, physical_size);
+	uint32_t threshold = std::min(8 * extent_size, physical_size);
 
 	if (size >= threshold) {
-		/* Below in fsp_fill_free_list() we assume
-		that we add at most FSP_FREE_ADD extents at
-		a time */
-		extent_size *= FSP_FREE_ADD;
+		return std::max(extent_size * FSP_FREE_ADD,
+				std::min(size * 4, 1048576U));
 	}
 
 	return extent_size;
@@ -1112,10 +1110,8 @@ fsp_alloc_from_free_frag(buf_block_t *header, buf_block_t *xdes, xdes_t *descr,
 buf_block_t* fsp_page_create(fil_space_t *space, uint32_t offset,
                              mtr_t *mtr) noexcept
 {
-  buf_block_t *free_block= buf_LRU_get_free_block(have_no_mutex),
-    *block= buf_page_create(space, offset, space->zip_size(), mtr, free_block);
-  if (UNIV_UNLIKELY(block != free_block))
-    buf_pool.free_block(free_block);
+  buf_block_t *block=
+    buf_page_create(space, offset, space->zip_size(), mtr, nullptr);
   fsp_init_file_page(space, block, mtr);
   return block;
 }
