@@ -212,6 +212,11 @@ btr_cur_pessimistic_insert(
 				| BTR_NO_UNDO_LOG_FLAG)) */
 	mtr_t*		mtr)	/*!< in/out: mini-transaction */
 	MY_ATTRIBUTE((nonnull(2,3,4,5,6,7,10), warn_unused_result));
+
+bool btr_cur_try_bounded_split_lock(btr_cur_t *cursor, ulint flags,
+                                    dtuple_t *entry, que_thr_t *thr,
+                                    mtr_t *mtr, dberr_t *out_err)
+	MY_ATTRIBUTE((nonnull(1,3,5,6), warn_unused_result));
 /*************************************************************//**
 See if there is enough place in the page modification log to log
 an update-in-place.

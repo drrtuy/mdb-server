@@ -629,7 +629,10 @@ btr_cur_will_modify_tree(
 {
 	ut_ad(!page_is_leaf(page));
 	ut_ad(mtr->memo_contains_flagged(&index->lock, MTR_MEMO_X_LOCK
-					 | MTR_MEMO_SX_LOCK));
+					 | MTR_MEMO_SX_LOCK
+					 | (lock_intention
+					    == BTR_INTENTION_INSERT
+					    ? MTR_MEMO_S_LOCK : 0)));
 
 	/* Pessimistic delete of the first record causes delete & insert
 	of node_ptr at upper level. And a subsequent page shrink is
@@ -742,6 +745,9 @@ btr_cur_will_modify_tree(
 		we should check it here in advance, since the max allowable
 		records in a page is limited. */
 		LIMIT_OPTIMISTIC_INSERT_DEBUG(n_recs, return true);
+		if (UNIV_UNLIKELY(n_recs >= 8188)) {
+			return true;
+		}
 
 		/* needs 2 records' space for the case the single split and
 		insert cannot fit.
@@ -750,8 +756,10 @@ btr_cur_will_modify_tree(
 		ulint	max_size
 			= page_get_max_insert_size_after_reorganize(page, 2);
 
-		if (max_size < BTR_CUR_PAGE_REORGANIZE_LIMIT + rec_size
-		    || max_size < rec_size * 2) {
+		if (max_size < rec_size * 2
+		    || (page_has_garbage(page)
+			&& max_size < BTR_CUR_PAGE_REORGANIZE_LIMIT + rec_size
+			&& page_get_max_insert_size(page, 2) < rec_size * 2)) {
 			return(true);
 		}
 
@@ -1113,6 +1121,12 @@ dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
   ut_ad(dtuple_check_typed(tuple));
   ut_ad(index()->page != FIL_NULL);
 
+  m_parent_block= nullptr;
+  m_new_block= nullptr;
+  m_parent_page_no= FIL_NULL;
+  m_parent_modify_clock= 0;
+  m_undo_logged= false;
+
   MEM_UNDEFINED(&up_match, sizeof up_match);
   MEM_UNDEFINED(&up_bytes, sizeof up_bytes);
   MEM_UNDEFINED(&low_match, sizeof low_match);
@@ -1179,18 +1193,20 @@ dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
 
   ulint node_ptr_max_size= 0, compress_limit= 0;
   rw_lock_type_t rw_latch= RW_S_LATCH;
+  bool bounded_smo= false;
 
   switch (latch_mode) {
   case BTR_MODIFY_TREE:
-    rw_latch= RW_X_LATCH;
     node_ptr_max_size= btr_node_ptr_max_size(index());
     if (latch_by_caller)
     {
       ut_ad(mtr->memo_contains_flagged(&index()->lock, MTR_MEMO_X_LOCK));
+      rw_latch= RW_X_LATCH;
       break;
     }
     if (lock_intention == BTR_INTENTION_DELETE)
     {
+      rw_latch= RW_X_LATCH;
       compress_limit= BTR_CUR_PAGE_COMPRESS_LIMIT(index());
       if (os_aio_pending_reads_approx() &&
           trx_sys.history_size_approx() > BTR_CUR_FINE_HISTORY_LENGTH)
@@ -1201,6 +1217,22 @@ dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
         break;
       }
     }
+    else if (lock_intention == BTR_INTENTION_INSERT &&
+             !index()->is_spatial() &&
+             index()->table->space && !index()->table->space->zip_size() &&
+             !dict_index_is_online_ddl(index()) &&
+             !(tuple->info_bits & REC_INFO_MIN_REC_FLAG) &&
+             !tuple->is_alter_metadata() &&
+             (!index()->is_clust() ||
+              dtuple_get_data_size(tuple, index()->table->not_redundant()) <
+              srv_page_size / 3))
+    {
+      bounded_smo= true;
+      rw_latch= RW_S_LATCH;
+      mtr_s_lock_index(index(), mtr);
+      break;
+    }
+    rw_latch= RW_X_LATCH;
     mtr_sx_lock_index(index(), mtr);
     break;
 #ifdef UNIV_DEBUG
@@ -1278,6 +1310,57 @@ dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
     height= page_level;
     tree_height= height + 1;
 
+    if (bounded_smo)
+    {
+      if (!height ||
+          mach_read_from_4(block->page.frame + PAGE_HEADER +
+                           PAGE_BTR_SEG_LEAF + FSEG_HDR_SPACE) !=
+          index()->table->space_id)
+      {
+      fallback_from_bounded:
+        bounded_smo= false;
+        lock_intention= BTR_INTENTION_BOTH;
+        m_parent_block= nullptr;
+        mtr->rollback_to_savepoint(savepoint);
+        mtr_sx_lock_index(index(), mtr);
+        rw_latch= RW_X_LATCH;
+        page_id.set_page_no(index()->page);
+        height= ULINT_UNDEFINED;
+        up_match= 0;
+        up_bytes= 0;
+        low_match= 0;
+        low_bytes= 0;
+        goto search_loop;
+      }
+      memcpy(m_seg_leaf,
+             block->page.frame + PAGE_HEADER + PAGE_BTR_SEG_LEAF,
+             FSEG_HEADER_SIZE);
+      if (height == 1)
+      {
+        rw_latch= RW_X_LATCH;
+        mtr->lock_register(block_savepoint, MTR_MEMO_PAGE_X_FIX);
+        if (!block->page.lock.s_x_upgrade_try())
+        {
+          block->page.lock.s_unlock();
+          block->page.lock.x_lock();
+          ut_ad(!block->page.is_freed());
+          if (btr_page_get_level(block->page.frame) != 1 ||
+              btr_page_get_index_id(block->page.frame) != index()->id ||
+              mach_read_from_4(block->page.frame + PAGE_HEADER +
+                               PAGE_BTR_SEG_LEAF + FSEG_HDR_SPACE) !=
+              index()->table->space_id)
+            goto fallback_from_bounded;
+          memcpy(m_seg_leaf,
+                 block->page.frame + PAGE_HEADER + PAGE_BTR_SEG_LEAF,
+                 FSEG_HEADER_SIZE);
+        }
+      }
+    }
+    else if (latch_mode == BTR_MODIFY_LEAF && height >= 1 && !zip_size)
+      memcpy(m_seg_leaf,
+             block->page.frame + PAGE_HEADER + PAGE_BTR_SEG_LEAF,
+             FSEG_HEADER_SIZE);
+
     if (!height)
     {
       /* The root page is also a leaf page.
@@ -1338,6 +1421,12 @@ dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
   else
     switch (latch_mode) {
     case BTR_MODIFY_TREE:
+      if (bounded_smo && height >= 1)
+      {
+        ut_ad(block_savepoint > savepoint + 1);
+        mtr->rollback_to_savepoint(block_savepoint - 1, block_savepoint);
+        block_savepoint--;
+      }
       break;
     case BTR_MODIFY_ROOT_AND_LEAF:
       ut_ad((mtr->at_savepoint(block_savepoint - 1)->page.id().page_no() ==
@@ -1406,7 +1495,7 @@ release_tree:
       ut_ad(latch_mode == BTR_MODIFY_TREE);
       ut_ad(rw_latch == RW_X_LATCH);
       /* x-latch also siblings from left to right */
-      if (page_has_prev(block->page.frame) &&
+      if (!bounded_smo && page_has_prev(block->page.frame) &&
           !btr_latch_prev(rw_latch, page_id, &err, mtr))
         goto func_exit;
       if (page_has_next(block->page.frame) &&
@@ -1430,11 +1519,20 @@ release_tree:
     ut_ad(up_match != uint16_t(~0U) || mode != PAGE_CUR_LE);
     ut_ad(low_match != uint16_t(~0U) || mode != PAGE_CUR_LE);
 
-    if (latch_mode == BTR_MODIFY_TREE &&
-        btr_cur_need_opposite_intention(block->page, index()->is_clust(),
-                                        lock_intention,
-                                        node_ptr_max_size, compress_limit,
-                                        page_cur.rec))
+    if (bounded_smo)
+    {
+      if ((low_match >= dict_index_get_n_unique_in_tree(index()) &&
+           !page_rec_is_infimum(page_cur.rec)) ||
+          (index()->is_unique() &&
+           (low_match >= dict_index_get_n_unique(index()) ||
+            up_match >= dict_index_get_n_unique(index()))))
+        goto fallback_from_bounded;
+    }
+    else if (latch_mode == BTR_MODIFY_TREE &&
+             btr_cur_need_opposite_intention(block->page, index()->is_clust(),
+                                             lock_intention,
+                                             node_ptr_max_size, compress_limit,
+                                             page_cur.rec))
         goto need_opposite_intention;
 
 #ifdef BTR_CUR_HASH_ADAPT
@@ -1461,9 +1559,28 @@ release_tree:
   ut_ad(block == mtr->at_savepoint(block_savepoint));
 
   switch (latch_mode) {
+  case BTR_MODIFY_LEAF:
+    if (height == 1 && !zip_size)
+    {
+      m_parent_page_no= block->page.id().page_no();
+      m_parent_modify_clock= block->modify_clock();
+    }
+    break;
   default:
     break;
   case BTR_MODIFY_TREE:
+    if (bounded_smo)
+    {
+      if (height == 1)
+      {
+        if (btr_cur_will_modify_tree(index(), block->page.frame,
+                                     BTR_INTENTION_INSERT, page_cur.rec,
+                                     node_ptr_max_size, zip_size, mtr))
+          goto fallback_from_bounded;
+        m_parent_block= block;
+      }
+      break;
+    }
     if (btr_cur_need_opposite_intention(block->page, index()->is_clust(),
                                         lock_intention,
                                         node_ptr_max_size, compress_limit,
@@ -1534,6 +1651,9 @@ release_tree:
   /* Go to the child node */
   page_id.set_page_no(btr_node_ptr_get_child_page_no(page_cur.rec, offsets));
 
+  if (bounded_smo && height == 2)
+    rw_latch= RW_X_LATCH;
+
   if (!--height)
   {
     /* We are about to access the leaf level. */
@@ -1587,7 +1707,7 @@ release_tree:
     case BTR_MODIFY_TREE:
       ut_ad(rw_latch == RW_X_LATCH);
 
-      if (lock_intention == BTR_INTENTION_INSERT &&
+      if (!bounded_smo && lock_intention == BTR_INTENTION_INSERT &&
           page_has_next(block->page.frame) &&
           page_rec_is_last(page_cur.rec, block->page.frame))
       {
@@ -2341,7 +2461,8 @@ btr_cur_optimistic_insert(
 	page = buf_block_get_frame(block);
 	index = cursor->index();
 
-	ut_ad(mtr->memo_contains_flagged(block, MTR_MEMO_PAGE_X_FIX));
+	ut_ad(mtr->memo_contains_flagged(block, MTR_MEMO_PAGE_X_FIX
+					 | MTR_MEMO_PAGE_SX_FIX));
 	ut_ad(!dict_index_is_online_ddl(index)
 	      || dict_index_is_clust(index)
 	      || (flags & BTR_CREATE_FLAG));
@@ -2402,7 +2523,7 @@ fail:
 
 		/* prefetch siblings of the leaf for the pessimistic
 		operation, if the page is leaf. */
-		if (leaf) {
+		if (leaf && cursor->m_parent_page_no == FIL_NULL) {
 			btr_cur_prefetch_siblings(block, index, mtr->trx);
 		}
 fail_err:
@@ -2482,7 +2603,8 @@ fail_err:
 			ut_ad(trx_id[1].len == DATA_ROLL_PTR_LEN);
 			ut_ad(*static_cast<const byte*>
 			      (trx_id[1].data) & 0x80);
-			if (flags & BTR_NO_UNDO_LOG_FLAG) {
+			if ((flags & (BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG))
+			    == BTR_NO_UNDO_LOG_FLAG) {
 				ut_ad(!memcmp(trx_id->data, reset_trx_id,
 					      DATA_TRX_ID_LEN));
 			} else {
@@ -2544,6 +2666,154 @@ fail_err:
 	return(DB_SUCCESS);
 }
 
+bool btr_cur_try_bounded_split_lock(btr_cur_t *cursor, ulint flags,
+                                    dtuple_t *entry, que_thr_t *thr,
+                                    mtr_t *mtr, dberr_t *out_err)
+{
+  dict_index_t *const index= cursor->index();
+  buf_block_t *const leaf= cursor->block();
+  *out_err= DB_FAIL;
+
+  if (cursor->m_parent_page_no == FIL_NULL ||
+      index->is_spatial() ||
+      !index->table->space || index->table->space->zip_size() ||
+      dict_index_is_online_ddl(index) ||
+      (entry->info_bits & REC_INFO_MIN_REC_FLAG) ||
+      entry->is_alter_metadata() ||
+      (index->is_clust() &&
+       dtuple_get_data_size(entry, index->table->not_redundant()) >=
+       srv_page_size / 3) ||
+      buf_pool.running_out() ||
+      mach_read_from_4(cursor->m_seg_leaf + FSEG_HDR_SPACE) !=
+      index->table->space_id)
+    return false;
+
+  ut_ad(!mtr->memo_contains_flagged(&index->lock,
+                                    MTR_MEMO_S_LOCK | MTR_MEMO_SX_LOCK |
+                                    MTR_MEMO_X_LOCK));
+#ifdef BTR_CUR_HASH_ADAPT
+  cursor->flag= BTR_CUR_BINARY;
+#endif
+  bool inherit= false;
+  dberr_t err= btr_cur_ins_lock_and_undo(flags, cursor, entry, thr, mtr,
+                                         &inherit);
+  if (UNIV_UNLIKELY(err != DB_SUCCESS))
+  {
+    *out_err= err;
+    return false;
+  }
+  cursor->m_undo_logged= true;
+
+  const uint32_t new_page_no=
+    fseg_reserve_leaf_page_no(index, cursor->m_seg_leaf, mtr, &err);
+  if (UNIV_UNLIKELY(err != DB_SUCCESS))
+    return false;
+  buf_block_t *free_block= nullptr;
+  if (UNIV_LIKELY(new_page_no != FIL_NULL))
+  {
+    free_block= buf_LRU_get_free_block(have_no_mutex);
+    memset_aligned<UNIV_PAGE_SIZE_MIN>(free_block->page.frame, 0,
+                                       srv_page_size);
+  }
+
+  const ulint savepoint= mtr->get_savepoint();
+  if (!index->lock.s_lock_try())
+  {
+  fail_early:
+    if (free_block)
+      buf_pool.free_block(free_block);
+    if (new_page_no != FIL_NULL)
+      fseg_unreserve_leaf_page_no(index, new_page_no);
+    return false;
+  }
+  mtr->memo_push(&index->lock, MTR_MEMO_S_LOCK);
+
+  const page_id_t parent_id(index->table->space_id, cursor->m_parent_page_no);
+  buf_block_t *parent=
+    buf_pool.page_fix(parent_id, &err, mtr->trx, buf_pool_t::FIX_NOWAIT);
+  if (!parent || parent == reinterpret_cast<buf_block_t*>(-1))
+  {
+    mtr->rollback_to_savepoint(savepoint);
+    goto fail_early;
+  }
+
+  bool locked= parent->page.lock.x_lock_try();
+  for (unsigned spin= 0;
+       !locked && spin < 2048 && !leaf->page.lock.is_waiting();
+       ++spin)
+  {
+    MY_RELAX_CPU();
+    locked= parent->page.lock.x_lock_try();
+  }
+  if (!locked)
+  {
+    parent->page.unfix();
+    mtr->rollback_to_savepoint(savepoint);
+    goto fail_early;
+  }
+
+  mtr->memo_push(parent, MTR_MEMO_PAGE_X_FIX);
+  btr_search_drop_page_hash_index(parent, index);
+
+  if (parent->page.is_freed() ||
+      !!page_is_comp(parent->page.frame) != index->table->not_redundant() ||
+      btr_page_get_index_id(parent->page.frame) != index->id ||
+      btr_page_get_level(parent->page.frame) != 1 ||
+      !fil_page_index_page_check(parent->page.frame))
+  {
+  fail:
+    mtr->rollback_to_savepoint(savepoint);
+    goto fail_early;
+  }
+
+  const ulint node_ptr_max= btr_node_ptr_max_size(index);
+  const ulint max_size=
+    page_get_max_insert_size_after_reorganize(parent->page.frame, 2);
+  if (page_get_n_recs(parent->page.frame) >= 8188 ||
+      max_size < node_ptr_max * 2 ||
+      (page_has_garbage(parent->page.frame) &&
+       max_size < BTR_CUR_PAGE_REORGANIZE_LIMIT + node_ptr_max &&
+       page_get_max_insert_size(parent->page.frame, 2) < node_ptr_max * 2))
+    goto fail;
+  LIMIT_OPTIMISTIC_INSERT_DEBUG(page_get_n_recs(parent->page.frame),
+                                goto fail);
+
+  if (parent->modify_clock() != cursor->m_parent_modify_clock)
+  {
+    page_cur_t pcur;
+    pcur.index= index;
+    pcur.block= parent;
+    uint16_t up_m= 0, low_m= 0;
+    if (page_cur_search_with_match(entry, PAGE_CUR_LE, &up_m, &low_m, &pcur,
+                                   nullptr))
+      goto fail;
+    mem_heap_t *heap= nullptr;
+    rec_offs offsets_[REC_OFFS_NORMAL_SIZE];
+    rec_offs_init(offsets_);
+    rec_offs *offsets= rec_get_offsets(pcur.rec, index, offsets_, 0,
+                                       ULINT_UNDEFINED, &heap);
+    const uint32_t child_no= btr_node_ptr_get_child_page_no(pcur.rec, offsets);
+    if (UNIV_LIKELY_NULL(heap))
+      mem_heap_free(heap);
+    if (child_no != leaf->page.id().page_no())
+      goto fail;
+  }
+
+  btr_search_drop_page_hash_index(leaf, index);
+
+  if (const uint32_t next_page_no= btr_page_get_next(leaf->page.frame);
+      next_page_no != FIL_NULL)
+  {
+    if (!btr_block_get(*index, next_page_no, RW_X_LATCH, mtr, &err))
+      goto fail;
+  }
+
+  cursor->m_parent_block= parent;
+  cursor->m_new_block= free_block;
+  cursor->m_parent_page_no= new_page_no;
+  return true;
+}
+
 /*************************************************************//**
 Performs an insert on a page of an index tree. It is assumed that mtr
 holds an x-latch on the tree and on the cursor page. If the insert is
@@ -2589,7 +2859,9 @@ btr_cur_pessimistic_insert(
 	*big_rec = NULL;
 
 	ut_ad(mtr->memo_contains_flagged(&index->lock, MTR_MEMO_X_LOCK
-					 | MTR_MEMO_SX_LOCK));
+					 | MTR_MEMO_SX_LOCK
+					 | (cursor->m_parent_block
+					    ? MTR_MEMO_S_LOCK : 0)));
 	ut_ad(mtr->memo_contains_flagged(btr_cur_get_block(cursor),
 					 MTR_MEMO_PAGE_X_FIX));
 	ut_ad(!dict_index_is_online_ddl(index)
@@ -2602,10 +2874,21 @@ btr_cur_pessimistic_insert(
 
 	/* Check locks and write to undo log, if specified */
 
-	dberr_t err = btr_cur_ins_lock_and_undo(flags, cursor, entry,
+	dberr_t err = DB_SUCCESS;
+	if (cursor->m_undo_logged) {
+		inherit = true;
+	} else {
+		err = btr_cur_ins_lock_and_undo(flags, cursor, entry,
 						thr, mtr, &inherit);
+	}
 
 	if (err != DB_SUCCESS) {
+		if (UNIV_UNLIKELY(cursor->m_new_block != nullptr)) {
+			buf_pool.free_block(cursor->m_new_block);
+			cursor->m_new_block = nullptr;
+			fseg_unreserve_leaf_page_no(index,
+						    cursor->m_parent_page_no);
+		}
 		return(err);
 	}
 
@@ -2613,11 +2896,14 @@ btr_cur_pessimistic_insert(
 	the index tree, so that the insert will not fail because of
 	lack of space */
 
-	err = fsp_reserve_free_extents(&n_reserved, index->table->space,
-				       uint32_t(cursor->tree_height / 16 + 3),
-				       FSP_NORMAL, mtr);
-	if (err != DB_SUCCESS) {
-		return err;
+	if (!cursor->m_parent_block) {
+		err = fsp_reserve_free_extents(&n_reserved, index->table->space,
+					       uint32_t(cursor->tree_height
+							/ 16 + 3),
+					       FSP_NORMAL, mtr);
+		if (err != DB_SUCCESS) {
+			return err;
+		}
 	}
 
 	if (page_zip_rec_needs_ext(rec_get_converted_size(index, entry, n_ext),
