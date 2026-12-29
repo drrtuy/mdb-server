@@ -315,7 +315,7 @@ row_ins_clust_index_entry_by_modify(
 		return(err);
 	}
 
-	if (mode != BTR_MODIFY_TREE) {
+	if (BTR_LATCH_MODE_WITHOUT_FLAGS(mode) != BTR_MODIFY_TREE) {
 		ut_ad(mode == BTR_MODIFY_LEAF
 		      || mode == BTR_MODIFY_LEAF_ALREADY_LATCHED
 		      || mode == BTR_MODIFY_ROOT_AND_LEAF
@@ -2714,7 +2714,9 @@ row_ins_clust_index_entry_low(
 						dfield->type.mtype,
 						dfield->type.prtype);
 					if (auto_inc
-					    && mode != BTR_MODIFY_TREE) {
+					    && BTR_LATCH_MODE_WITHOUT_FLAGS(
+						    mode)
+					    != BTR_MODIFY_TREE) {
 						mode = btr_latch_mode(
 							BTR_MODIFY_ROOT_AND_LEAF
 							^ BTR_MODIFY_LEAF
@@ -2854,8 +2856,9 @@ row_level_insert:
 	if (auto_inc) {
 		buf_block_t* root =
 			mtr.at_savepoint(mode != BTR_MODIFY_ROOT_AND_LEAF);
-		ut_ad(index->page == root->page.id().page_no());
-		page_set_autoinc(root, auto_inc, &mtr, false);
+		if (index->page == root->page.id().page_no()) {
+			page_set_autoinc(root, auto_inc, &mtr, false);
+		}
 	}
 
 	if (UNIV_UNLIKELY(entry->info_bits != 0)) {
@@ -2932,7 +2935,7 @@ row_level_insert:
 do_insert:
 		rec_t*	insert_rec;
 
-		if (mode != BTR_MODIFY_TREE) {
+		if (BTR_LATCH_MODE_WITHOUT_FLAGS(mode) != BTR_MODIFY_TREE) {
 			ut_ad(mode == BTR_MODIFY_LEAF
 			      || mode == BTR_MODIFY_LEAF_ALREADY_LATCHED
 			      || mode == BTR_MODIFY_ROOT_AND_LEAF
@@ -2942,6 +2945,20 @@ do_insert:
 				flags, &pcur.btr_cur, &offsets, &offsets_heap,
 				entry, &insert_rec, &big_rec,
 				n_ext, thr, &mtr);
+			if (err == DB_FAIL && mode == BTR_MODIFY_LEAF) {
+				if (btr_cur_try_bounded_split_lock(
+					    &pcur.btr_cur, flags, entry,
+					    thr, &mtr, &err)) {
+					err = btr_cur_pessimistic_insert(
+						flags, &pcur.btr_cur,
+						&offsets, &offsets_heap,
+						entry, &insert_rec, &big_rec,
+						n_ext, thr, &mtr);
+				} else if (pcur.btr_cur.m_undo_logged
+					   && err == DB_FAIL) {
+					err = DB_OUT_OF_MEMORY;
+				}
+			}
 		} else {
 			if (buf_pool.running_out()) {
 				err = DB_LOCK_TABLE_FULL;
@@ -3210,6 +3227,16 @@ row_ins_sec_index_entry_low(
 				flags, &cursor, &offsets, &offsets_heap,
 				entry, &insert_rec,
 				&big_rec, 0, thr, &mtr);
+			if (err == DB_FAIL
+			    && !dict_index_is_spatial(index)
+			    && btr_cur_try_bounded_split_lock(
+				    &cursor, flags, entry, thr, &mtr, &err)) {
+				err = btr_cur_pessimistic_insert(
+					flags, &cursor,
+					&offsets, &offsets_heap,
+					entry, &insert_rec,
+					&big_rec, 0, thr, &mtr);
+			}
 			if (err == DB_SUCCESS
 			    && dict_index_is_spatial(index)
 			    && rtr_info.mbr_adj) {
@@ -3333,6 +3360,11 @@ row_ins_clust_index_entry(
 	DEBUG_SYNC_C_IF_THD(thr_get_trx(thr)->mysql_thd,
 			    "after_row_ins_clust_index_entry_leaf");
 
+	if (err == DB_OUT_OF_MEMORY) {
+		flags |= BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
+		err = DB_FAIL;
+	}
+
 	if (err != DB_FAIL) {
 		DEBUG_SYNC_C("row_ins_clust_index_entry_leaf_after");
 		DBUG_RETURN(err);
@@ -3342,8 +3374,8 @@ row_ins_clust_index_entry(
 	log_free_check();
 
 	err = row_ins_clust_index_entry_low(
-		flags, BTR_MODIFY_TREE, index, n_uniq, entry,
-		n_ext, thr);
+		flags, entry->info_bits ? BTR_MODIFY_TREE : BTR_INSERT_TREE,
+		index, n_uniq, entry, n_ext, thr);
 
 	entry->n_fields = orig_n_fields;
 
